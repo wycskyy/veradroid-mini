@@ -90,4 +90,4 @@ VeraDroid Mini 衍生自 [VeraDroid](https://github.com/xyc0677/veradroid)，并
 
 ## 贡献者与致谢（Contributors）
 
-感谢所有上游开发者、社区测试者、日志贡献者与支持者！完整致谢名单请见 [`CONTRIBUTORS.md`](CONTRIBUTORS.md)。
+感谢所有上游开发者、社区测试者、日志贡献者与支持者！特别感谢 [@shisandudetaipingyang](https://github.com/shisandudetaipingyang)（[veradroid-mini-kpw4](https://github.com/shisandudetaipingyang/veradroid-mini-kpw4) 单核低内存专项调优与 `#57` 掌阅墨水屏版研究）与 `@xLI4n`（`#55` 深度休眠续航修复）。完整致谢名单请见 [`CONTRIBUTORS.md`](CONTRIBUTORS.md)。

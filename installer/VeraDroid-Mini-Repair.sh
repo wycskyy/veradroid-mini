@@ -2,6 +2,7 @@
 # Name: VeraDroid Mini 排障自检
 # Author: ajie / wenjin.jp
 # DontUseFBInk
+# VD_REPAIR_REV=2026120802
 #
 # Safe, non-destructive diagnostic & repair scriptlet for VeraDroid Mini.
 # 100% isolated: NEVER deletes user books, Android data, or full VeraDroid.
@@ -19,6 +20,16 @@ US_ROOT=/mnt/us
 APK_DIR="$US_ROOT/veradroid-mini-apks"
 DIAG_FILE="$US_ROOT/veradroid-mini-diag.txt"
 
+# 诊断上传只发匿名 ID：保留前 6 位（机型代码，用来认机型），其余换成加盐哈希。以前直接发完整序列号（2026-12-07 审计）
+vd_diag_anon_id() {
+    _va_r=$1
+    case "$_va_r" in ''|unknown|mini-unknown) printf '%s\n' "$_va_r"; return 0 ;; esac
+    [ "${#_va_r}" -le 8 ] && { printf '%s\n' "$_va_r"; return 0; }
+    _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | sha256sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | md5sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=x
+    printf '%s%s\n' "$(printf '%s' "$_va_r" | cut -c1-6)" "$_va_h"
+}
 screen() {
     eips -c >/dev/null 2>&1 || true
     fb=
@@ -83,6 +94,7 @@ if [ -n "$DIAG_STAGE" ]; then
     [ -r "$SHM/input.err" ] && tail -c 65536 "$SHM/input.err" > "$DIAG_STAGE/input.err" 2>/dev/null || true
     [ -r "$SHM/epd.log" ] && tail -c 262144 "$SHM/epd.log" > "$DIAG_STAGE/epd.log" 2>/dev/null || true
     [ -r "$VD/logs/start.log" ] && tail -c 131072 "$VD/logs/start.log" > "$DIAG_STAGE/start.log" 2>/dev/null || true
+    [ -r "$VD/logs/install.log" ] && tail -c 262144 "$VD/logs/install.log" > "$DIAG_STAGE/install.log" 2>/dev/null || true
     [ -r "$VD/state/boot-fail.log" ] && tail -c 65536 "$VD/state/boot-fail.log" > "$DIAG_STAGE/boot-fail.log" 2>/dev/null || true
     for _bs in $(ls -t "$VD/state"/boot-stall-*.txt 2>/dev/null | head -n 3); do
         [ -r "$_bs" ] && tail -c 131072 "$_bs" > "$DIAG_STAGE/$(basename "$_bs")" 2>/dev/null || true
@@ -185,7 +197,33 @@ MODEL="unknown"
 if [ -r "$VD/state/model" ]; then
     MODEL=$(cat "$VD/state/model" 2>/dev/null || echo unknown)
 elif [ -r /proc/usid ]; then
-    MODEL="USID:$(cut -c1-6 /proc/usid 2>/dev/null || echo unknown)"
+    # 没有 state/model 时按序列号认（和管理工具 / 安装器同一张表的常见机型）；认不出就是 unknown。
+    # 以前把 "USID:<前 6 位>" 当成机型上报，诊断里出现 mini-USIDG000WM 这种“机型”（2026-12-07 审计）
+    _rp_u=$(tr -cd 'A-Za-z0-9' < /proc/usid 2>/dev/null)
+    case "$(printf '%s' "$_rp_u" | cut -c4-6)" in
+        33W|33X) MODEL=pw6 ;; 5R0|5R1|5R2|5R3|5R4|5R5|65N|65P|65Q) MODEL=pw7 ;;
+        6HQ|6HR|6HN|6HP|5W6|5W5|56T|56S|56U|56V) MODEL=kt7 ;;
+        4PG|4PE|4PL|4F8|4FA|454) MODEL=ks3 ;; 4VX|4PF|4PH|4F9|4FB|46P) MODEL=ksc ;;
+    esac
+    if [ "$MODEL" = unknown ]; then
+        # 序列号表没收录的新批次（2026-12-09 巡检：KPW6 GR73H 报成 unknown）：按设备树认，和 settings.sh 同一张表
+        case "$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)" in
+            *sangria*) MODEL=pw6 ;; *seabreeze*) MODEL=cs ;; *pw7*) MODEL=pw7 ;;
+            *po8*|*prosecco*|*platpo8*|*kt7*|*kc2026*|*basic6*) MODEL=kt7 ;;
+            *paloma*|*pa6*) MODEL=ks3 ;; *calvados*|*cs8*) MODEL=ksc ;; *malbec*) MODEL=pw5 ;;
+            *rossini*) MODEL=kt6 ;; *cava*) MODEL=kt5 ;; *barolo*) MODEL=ks ;; *pisco*) MODEL=ks2 ;;
+            *imx7d-zelda*) if [ -e /proc/self/ns/pid ]; then MODEL=ko3; else MODEL=oa2; fi ;;
+        esac
+    fi
+    if [ "$MODEL" = unknown ]; then
+        case "$(printf '%s' "$_rp_u" | cut -c1-6)" in
+            G000P1|G000S1|G000SA|G000S2) MODEL=oa2 ;; G000PP) MODEL=pw4 ;;
+            G000WL|G000WM|G000WN|G000WP|G000WQ|G0011L) MODEL=ko3 ;;
+            G090G1|G090LK|G090KB) MODEL=pw3 ;; G0910L) MODEL=kt4 ;; G0B0GC) MODEL=oa1 ;; G000K9) MODEL=kt3 ;;
+            B01309) MODEL=kv ;; B05A22|901700) MODEL=pw2 ;; 90C606) MODEL=kt2 ;;
+            G001PX|G001LG) MODEL=pw5 ;; G6G3KM) MODEL=kt6 ;;
+        esac
+    fi
 fi
 FW=$(cat /etc/prettyversion.txt 2>/dev/null || echo "unknown")
 UNAME=$(uname -a 2>/dev/null || echo "unknown")
@@ -245,6 +283,12 @@ MEM_FREE=$(awk '
     else
         echo "(未在 $SYS/veradroid.log 读取到日志，可能系统盘当前未挂载或尚未启动过)"
     fi
+    if [ -r "$VD/logs/install.log" ] && [ ! -f "$VD/build" ]; then
+        echo ""
+        echo "[veradroid-mini/logs/install.log 最后 20 行（未装成功时）]"
+        tail -n 20 "$VD/logs/install.log" 2>&1 || true
+        echo "/mnt/base-us 剩余: $(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}') MB（首次安装需 >= 1500 MB）"
+    fi
     if [ -r "$VD/logs/start.log" ]; then
         echo ""
         echo "[veradroid-mini/logs/start.log 最后 20 行]"
@@ -267,7 +311,8 @@ if [ -n "$DIAG_STAGE" ] && [ -d "$DIAG_STAGE" ] && command -v curl >/dev/null 2>
     _up_model=$(printf 'mini-%s' "$_up_model" | tr -cd 'A-Za-z0-9_.-' | cut -c1-32)
     [ -n "$_up_model" ] || _up_model="mini-repair"
 
-    _up_ver=$(cat "$DIAG_STAGE/.version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo "0.1.0")
+    # build（0.4.x）优先；version 文件一直是产品版本 0.1.0
+    _up_ver=$(cat "$VD/build" 2>/dev/null || cat "$DIAG_STAGE/.version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo "0.1.0")
     _up_ver=$(printf '%s' "$_up_ver" | tr -cd 'A-Za-z0-9_.-' | cut -c1-32)
     [ -n "$_up_ver" ] || _up_ver="0.1.0"
 
@@ -275,6 +320,7 @@ if [ -n "$DIAG_STAGE" ] && [ -d "$DIAG_STAGE" ] && command -v curl >/dev/null 2>
     if [ -z "$_up_did" ] && [ -r /proc/usid ]; then
         _up_did=$(cut -c1-16 /proc/usid 2>/dev/null | tr -cd 'A-Za-z0-9._-')
     fi
+    _up_did=$(vd_diag_anon_id "$_up_did")
     [ -n "$_up_did" ] || _up_did="mini-repair"
     rm -f "$DIAG_STAGE/.device-id" "$DIAG_STAGE/.version" "$DIAG_STAGE/.model" 2>/dev/null || true
 

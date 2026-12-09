@@ -24,7 +24,7 @@ diag_save() {
     cp $LOG $d/veradroid.log 2>/dev/null
     cp $W/epd.log $d/epd.log 2>/dev/null
     cp $W/input.log $d/input.log 2>/dev/null
-    # 停止 / 安装的记录不在 veradroid.log 里：用户诊断 632015 里更新后有一次“启动后 10 秒被停掉、再点启动 20 分钟没反应”，
+    # 停止 / 安装的记录不在 veradroid.log 里：用户诊断 里更新后有一次“启动后 10 秒被停掉、再点启动 20 分钟没反应”，
     # 当时 stop.sh 和安装器写了什么没有带上来
     tail -c 65536 /tmp/veradroid-mini-stop.log > $d/stop.log 2>/dev/null
     # 诊断包里的文件名照旧（veradroid-install.log 等）：新位置 veradroid/logs/ 没有就取根目录老版本写的那份   (root-legacy: 只是诊断包里的名字)
@@ -53,6 +53,8 @@ diag_save() {
     { for fl_k in flIntensity flMaxIntensity flRawIntensity flAuto alsLux currentAmberLevel; do echo "$fl_k=$(lipc-get-prop com.lab126.powerd $fl_k 2>&1)"; done
       for fl_d in /sys/class/backlight/*; do [ -d "$fl_d" ] && echo "${fl_d##*/}: brightness=$(cat $fl_d/brightness 2>/dev/null) actual=$(cat $fl_d/actual_brightness 2>/dev/null) max=$(cat $fl_d/max_brightness 2>/dev/null)"; done
       echo "-- ctl/status"; cat $X/ctl/status 2>/dev/null; } > $d/kindle-frontlight.txt 2>&1
+    { command -v powerd_test >/dev/null 2>&1 && vd_timeout 5 powerd_test -s 2>&1
+      echo "-- wakeup_sources"; cat /sys/kernel/debug/wakeup_sources 2>/dev/null || cat /proc/wakelocks 2>/dev/null; } > $d/kindle-powerd.txt 2>&1
     for f in version cmdline cpuinfo partitions filesystems modules devices buddyinfo vmstat zoneinfo slabinfo pagetypeinfo softirqs locks keys; do
         cat /proc/$f > $d/kindle-proc-$f.txt 2>/dev/null
     done
@@ -75,7 +77,7 @@ diag_save() {
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b crash -d -v threadtime' > $d/android-logcat-crash.txt 2>&1
         adb_sh 'export PATH=/system/bin:/system/xbin; getprop' > $d/android-getprop.txt 2>&1
         # 没开机完成（system_server 起不来、binder 不通）时 dumpsys / settings / pm 每条都只会留下一行
-        # "Aborted"（用户诊断 001122、092A03：几十个 23 字节的文件）。日志和属性上面已经有了，这里只记一句。
+        # "Aborted"（用户诊断、092A03：几十个 23 字节的文件）。日志和属性上面已经有了，这里只记一句。
         if ! grep -q '^\[sys.boot_completed\]: \[1\]' $d/android-getprop.txt 2>/dev/null; then
             echo "android has not finished booting: dumpsys skipped (see android-logcat-all.txt and android-tombstones)" > $d/android-NOT-BOOTED.txt
         else
@@ -225,7 +227,7 @@ log_cap() {   # log_cap <文件> <字节>
 }
 # /var 是 Kindle 的 64 MB tmpfs（/tmp 也指向 /var/tmp）。Kindle 的 fastmetrics 每 10 分钟把一批指标存成 /var/tmp/fm-out-<毫秒>
 # （约 150 KB），由 tmd 上传后删掉。Android 在前台时 tmd 被我们停着（framework.sh 的 FW_BASE），批次只进不出；没注册 / 离线的
-# Kindle 上 tmd 在也发不出去。PW6（.18，5.20.2）用了 5 天堆了 336 个、52 MB，/var 到了 87-93%。满了以后 Kindle 和我们往
+# Kindle 上 tmd 在也发不出去。PW6（测试机，5.20.2）用了 5 天堆了 336 个、52 MB，/var 到了 87-93%。满了以后 Kindle 和我们往
 # /tmp、/var/run、/var/log 写的东西全失败（停止日志、整包更新的下载、ssh、upstart 的状态文件），界面和返回都可能卡住。
 # /var 用到 70% 以上时从最旧的批次删起，降到 60% 以下为止，最新的 20 个不动。只删这一种文件（Kindle 自己的遥测缓存，不是用户数据）。
 var_used() { df -k /var 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5 + 0 }'; }
@@ -392,10 +394,23 @@ wd_settings_sync() {
 single_app_guard() {
     type single_app_active >/dev/null 2>&1 && single_app_active || return 0
     [ -f "$W/booted" ] && [ -f "$W/single_app.started" ] || return 0
+    [ -f "$X/ctl/installing.apk" ] || [ -f /dev/kfb/ctl/installing.apk ] && return 0
     [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/idlefz" ] || [ -f "$W/restarting" ] || [ -d "$W/exiting" ] && return 0
     if pidof "$SINGLE_APP" >/dev/null 2>&1; then
-        type single_app_protect >/dev/null 2>&1 && single_app_protect
+        [ -f "$W/single_app.seen" ] || : > "$W/single_app.seen"
+        alive $W/vdd.pid || { type single_app_protect >/dev/null 2>&1 && single_app_protect; }
         return 0
+    fi
+    # 上一次拉起还没做完：慢机上 monkey 自己的 JVM 就要起几十秒（模拟器 KV 35 秒、PW3 82 秒），
+    # 这段时间进程本来就不在，不能算又死了一次（以前 21 秒一轮连记 3 次，直接退回 Kindle）
+    alive "$W/single_app.relaunch.pid" && return 0
+    # 开机后的第一次拉起还没见它跑起来过：慢机上冷启动加开机后的一串设置要一两分钟，这段时间不算死掉
+    # （Voyage / PW3 用户诊断：10 次退回 Kindle 都在开机 5 分钟内、“launched”那行之前）。最多等 180 秒，过了照常拉起
+    if [ ! -f "$W/single_app.seen" ]; then
+        _sag_st=; read -r _sag_st < "$W/single_app.started" 2>/dev/null || true
+        case "$_sag_st" in ''|*[!0-9]*) _sag_st=0 ;; esac
+        read -r _sag_now _ < /proc/uptime; _sag_now=${_sag_now%%.*}
+        [ $((_sag_now - _sag_st)) -lt 180 ] && return 0
     fi
     _sag_top=$(adb_sh_t 5 'dumpsys window windows 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp"' 2>/dev/null)
     case "$_sag_top" in
@@ -418,8 +433,11 @@ single_app_guard() {
         echo "$_sag_now" >> "$W/single_app.restarts.tmp"
         mv -f "$W/single_app.restarts.tmp" "$W/single_app.restarts" 2>/dev/null || true
         t "[single-app] $SINGLE_APP died unexpectedly, relaunching ($((_sag_cnt + 1))/3 in 5m)"
-        adb_sh_t 10 "monkey -p $SINGLE_APP -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true
-        type single_app_protect >/dev/null 2>&1 && single_app_protect
+        # 放到后台做，时限 120 秒：以前是 10 秒，慢机上 monkey 还没发出启动请求就被杀掉，拉起从来没成功过
+        ( adb_sh_t 120 "monkey -p $SINGLE_APP -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true
+          alive $W/vdd.pid || { type single_app_protect >/dev/null 2>&1 && single_app_protect; }
+          rm -f "$W/single_app.relaunch.pid" ) </dev/null >>"$LOG" 2>&1 &
+        echo $! > "$W/single_app.relaunch.pid"
         return 0
     fi
     rm -f "$W/single_app.restarts.tmp"
@@ -455,18 +473,16 @@ single_app_autowifi_tick() {
     fi
     return 0
 }
-# Pillar 3: On-Demand VeraIME & MiniStub Memory Trim (<700 MB devices).
-# When WeRead is foreground and neither MiniPanelActivity nor IME window is visible for >=30s,
-# trim both processes to COMPLETE at most once per 120s (zero CPU spike during cooldown).
+# Pillar 3: One-Shot Post-Boot VeraIME & MiniStub Memory Trim (<700 MB devices).
+# Runs at most ONCE per boot (guarded by $W/turbo.trimmed) after WeRead has been foreground >=30s,
+# never periodically while reading (periodic JVM `am send-trim-memory` caused 10-20s stalls on 512MB PW4/PW3/KV).
 turbo_bg_trim_tick() {
+    [ -f "$W/turbo.trimmed" ] && return 0
     type lowmem_ram >/dev/null 2>&1 && lowmem_ram || return 0
     [ -f "$W/booted" ] || return 0
     [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/idlefz" ] && return 0
     read -r _tt_now _ < /proc/uptime 2>/dev/null; _tt_now=${_tt_now%%.*}
     case "$_tt_now" in ''|*[!0-9]*) return 0 ;; esac
-    if [ "${WD_TRIM_LAST:-0}" -gt 0 ] 2>/dev/null && [ $((_tt_now - WD_TRIM_LAST)) -lt 120 ]; then
-        return 0
-    fi
     pidof com.tencent.weread.eink >/dev/null 2>&1 || { WD_TRIM_SINCE=0; return 0; }
     if ! pidof com.veradroid.ime >/dev/null 2>&1 && ! pidof com.veradroid.mini >/dev/null 2>&1; then
         WD_TRIM_SINCE=0
@@ -489,10 +505,17 @@ turbo_bg_trim_tick() {
         return 0
     fi
     if [ $((_tt_now - WD_TRIM_SINCE)) -ge 30 ]; then
-        adb_sh_t 10 'am send-trim-memory com.veradroid.ime COMPLETE; am send-trim-memory com.veradroid.mini COMPLETE' >/dev/null 2>&1 || true
+        if type native_panel_enabled >/dev/null 2>&1 && native_panel_enabled; then
+            adb_sh_t 10 'am send-trim-memory com.veradroid.ime COMPLETE; am send-trim-memory com.veradroid.mini COMPLETE' >/dev/null 2>&1 || true
+            t "[turbo] trimmed VeraIME & MiniStub memory (COMPLETE, once per boot)"
+        else
+            # Keep MiniStub warm (UI_HIDDEN instead of COMPLETE) when Java MiniPanelActivity is active so pull-down doesn't cold-reinflate
+            adb_sh_t 10 'am send-trim-memory com.veradroid.ime COMPLETE; am send-trim-memory com.veradroid.mini UI_HIDDEN' >/dev/null 2>&1 || true
+            t "[turbo] trimmed VeraIME (COMPLETE) & MiniStub (UI_HIDDEN, once per boot)"
+        fi
+        : > "$W/turbo.trimmed" 2>/dev/null || true
         WD_TRIM_LAST=$_tt_now
         WD_TRIM_SINCE=0
-        t "[turbo] trimmed VeraIME & MiniStub memory (COMPLETE)"
     fi
     return 0
 }
@@ -506,29 +529,50 @@ watchdog() {
     [ -n "$SYS" ] && [ -f "$SYS/settings.conf" ] && wd_conf_mt=$(stat -c %Y "$SYS/settings.conf" 2>/dev/null || stat -f %m "$SYS/settings.conf" 2>/dev/null)
     wd_tick=0
     while :; do
-        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then sleep_for=60; else sleep_for=20; fi
+        if [ -f $W/saver_frozen ]; then sleep_for=120
+        elif [ -f $W/frozen ]; then sleep_for=60
+        else sleep_for=20; fi
         sleep $sleep_for
         kill -0 $P 2>/dev/null || { t "system exited"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; break; }
         wd_tick=$((wd_tick + 1))
         wd_settings_sync
-        lmk_kernel_tune 2>/dev/null || true
+        alive $W/vdd.pid || lmk_kernel_tune 2>/dev/null || true
         if [ $((wd_tick % 3)) -eq 1 ] || [ $sleep_for -ge 60 ]; then
             host_oom_protect
             var_guard; pm_pending_guard
             log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536
         fi
         if [ ! -f $W/frozen ] && [ ! -f $W/restarting ]; then
+            # KINDLE_UI=stop 期间 vdkaf 顶替 com.lab126.kaf：即使在阅读空闲冻结（idlefz）期间异常退出也会导致电源键失灵，立即拉起
+            if [ "$(cat $FWD/mode 2>/dev/null)" = stop ] && [ -f $W/vdkaf.pid ] && ! alive $W/vdkaf.pid && type vdkaf_start >/dev/null 2>&1; then
+                n=$(cat $W/vdkaf.restarts 2>/dev/null || echo 0)
+                if [ "$n" -lt 5 ]; then
+                    echo $((n + 1)) > $W/vdkaf.restarts
+                    t "fw: vdkaf (pid $(cat $W/vdkaf.pid)) gone, restarting it ($((n + 1))/5)"
+                    vdkaf_start
+                    host_oom_protect
+                fi
+            fi
             if [ -f $W/sleep.pid ] && ! alive $W/sleep.pid && type sleep_watch >/dev/null 2>&1; then
                 t "sleep watch (pid $(cat $W/sleep.pid 2>/dev/null)) gone, restarting it"
                 sleep_watch &
                 echo $! > $W/sleep.pid
                 host_oom_protect
             fi
-            if [ ! -f $W/splash.on ] && { [ -f $W/saver_frozen ] || [ -f $W/saver_nofreeze ] || [ -f $X/ctl/sleep ]; } && type sleep_state >/dev/null 2>&1 && [ "$(sleep_state)" = active ]; then
-                sleep_reconcile
+            if [ ! -f $W/splash.on ] && type sleep_state >/dev/null 2>&1; then
+                _wd_ss=$(sleep_state)
+                if [ "$_wd_ss" = active ] && { [ -f $W/saver_frozen ] || [ -f $W/saver_nofreeze ] || [ -f $X/ctl/sleep ]; }; then
+                    sleep_reconcile
+                elif [ "$_wd_ss" = saver ] && [ ! -f $W/saver_frozen ] && [ ! -f $W/saver_nofreeze ] && [ ! -f $X/ctl/sleep ]; then
+                    sleep_reconcile
+                fi
             fi
         fi
         if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
+            type idle_tick >/dev/null 2>&1 && idle_tick
+            type sleep_charge_idle_tick >/dev/null 2>&1 && sleep_charge_idle_tick
+        fi
+        if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && [ ! -f $W/idlefz ]; then
             # 命令监听没了（FIFO 建不起来、被杀）：桌面的“返回 Kindle”、设置、手势全都没反应，只能重启 Kindle。重新起一个。
             alive $W/cmd.pid || { t "cmd listener gone, restarting it"; cmd_listen & echo $! > $W/cmd.pid; }
             # 显示桥 / 触摸前端没了（崩溃、被 OOM 杀掉）：以前没人管，屏幕永远停在最后一帧，或者 Android 再也收不到触摸，
@@ -537,15 +581,17 @@ watchdog() {
             # 桌面 / 输入法不换出、后台应用定时停止（memkeep.sh）
             type mem_keep_tick >/dev/null 2>&1 && { mem_keep_tick; bg_stop_tick; wifi_idle_tick; }
             # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
-            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断 092A03）。pid 变了就重新设一次。
-            ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
+            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。pid 变了就重新设一次。
+            ss=$(pidof system_server 2>/dev/null); ss=${ss%% *}
             if [ -n "$ss" ]; then
-                case "$(sed 's/.*) //' /proc/$ss/stat 2>/dev/null)" in
+                _ss_st=; [ -r "/proc/$ss/stat" ] && read -r _ss_st < "/proc/$ss/stat" || true
+                case "${_ss_st#*) }" in
                     T*) t "watchdog: system_server ($ss) stuck in T state while unfrozen, sending SIGCONT"; kill -CONT $(ns_pids 2>/dev/null) 2>/dev/null ;;
                 esac
             fi
-            if [ -n "$ss" ] && [ "$ss" != "$(cat $W/ss.pid 2>/dev/null)" ]; then
-                [ -f $W/ss.pid ] && [ -f $W/booted ] && { t "system_server restarted ($(cat $W/ss.pid) -> $ss): re-tuning lmkd"; ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock; lmk_restart_steps "$ss" ) </dev/null >>$LOG 2>&1 & }
+            _ss_old=; [ -r "$W/ss.pid" ] && read -r _ss_old < "$W/ss.pid" || true
+            if [ -n "$ss" ] && [ "$ss" != "$_ss_old" ]; then
+                [ -f $W/ss.pid ] && [ -f $W/booted ] && { t "system_server restarted ($_ss_old -> $ss): re-tuning lmkd"; ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock; lmk_restart_steps "$ss" ) </dev/null >>$LOG 2>&1 & }
                 { [ -f $W/booted ] || [ ! -f $W/ss.pid ]; } && echo "$ss" > $W/ss.pid   # a restart seen before booted is retried on the next tick (GitHub #42)
             fi
             # 兜底：只有 lmkd、没有内核 LMK 的 512 MB 机型（PW4 等 4.1 内核；有内核 LMK 的机型上面每轮的 lmk_kernel_tune 已经在纠正）
@@ -557,9 +603,9 @@ watchdog() {
                 [ $((wd_up - wd_lmk_t)) -ge 300 ] && { wd_lmk_t=$wd_up; ( LMK_QUIET=1 lmk_send ) </dev/null >>$LOG 2>&1 & }
             fi
         fi
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { { [ -f $X/home/settings.new ] || [ -f $X/ctl/settings.new ]; } && settings_apply; }
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { { [ -f $X/home/settings.new ] || [ -f $X/ctl/settings.new ]; } && settings_apply; }
         # Wi-Fi 省电（network.sh）、新装 / 更新的应用排队预编译（compile.sh）、电量记录（energy.sh）
-        if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
+        if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && [ ! -f $W/idlefz ]; then
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
             single_app_autowifi_tick
             type net_watch_tick >/dev/null 2>&1 && net_watch_tick    # Kindle 的网络变了 / 定时：从 Android 里查一次网络（network.sh）
@@ -569,9 +615,10 @@ watchdog() {
             single_app_guard
             turbo_bg_trim_tick
             type weread_profile_aot_tick >/dev/null 2>&1 && weread_profile_aot_tick
+            type weread_aot_autosync_tick >/dev/null 2>&1 && weread_aot_autosync_tick     # 开机后自动装微信读书云端 AOT（mini-update.sh）
         fi
-        type bat_log >/dev/null 2>&1 && bat_log
-        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; else bat_poke_tick; fi
+        [ -f $W/saver_frozen ] || { type bat_log >/dev/null 2>&1 && bat_log; }
+        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; elif [ ! -f $W/idlefz ]; then bat_poke_tick; fi
         # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后立刻触发
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
         # 系统盘快满了就自动扩（storage.sh）。冻结时不做。

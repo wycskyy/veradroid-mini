@@ -22,6 +22,12 @@ status_write() {
     flmax=$(lipc-get-prop $p flMaxIntensity 2>/dev/null)
     if [ "${FL_WARM:-lipc}" != none ]; then warm=$(lipc-get-prop $p currentAmberLevel 2>/dev/null); else warm=; fi
     wifi=$(wifi_state)
+    ssid=
+    if [ "$wifi" = 1 ]; then
+        ssid=$(iwgetid -r 2>/dev/null | tr -d '\r\n')
+        [ -n "$ssid" ] || ssid=$(vd_timeout 2 lipc-get-prop com.lab126.wifid currentEssid 2>/dev/null | tr -d '\r\n')
+        case "$ssid" in ''|none|null) ssid= ;; esac
+    fi
     slp=$(lipc-get-prop $p screenSaverTimeout 2>/dev/null)
     lan=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
     # QEMU/USB-net and some jailbreaks expose eth0 instead of wlan0.
@@ -32,7 +38,7 @@ status_write() {
     {
         echo "battery=${bat:-0}"; echo "charging=${chg:-0}"
         echo "light=${fl:-0}"; echo "lightmax=${flmax:-24}"; echo "warmth=${warm:-0}"
-        echo "wifi=${wifi:-1}"; echo "invert=${inv:-0}"; echo "sleep=${slp:-600}"; echo "lanip=$lan"
+        echo "wifi=${wifi:-1}"; echo "ssid=$ssid"; echo "invert=${inv:-0}"; echo "sleep=${slp:-600}"; echo "lanip=$lan"
         if [ -f /etc/upstart/veradroid-mini-boot.conf ] && [ -f "$VD/state/direct-boot.on" ]; then
             echo "directboot=1"
         else

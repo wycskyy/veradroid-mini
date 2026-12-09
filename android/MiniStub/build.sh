@@ -1,14 +1,15 @@
 #!/bin/sh
 # Build com.veradroid.mini (MiniStub.apk) in /tmp/ministub-build using vdaosp:7.1.
-# Never modifies $AOSP_DIR/src (mounted read-only as /aosp:ro).
+# Never modifies $AOSP_WORK/src (mounted read-only as /aosp:ro).
 set -e
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 OUT_APK="$SCRIPT_DIR/MiniStub.apk"
-AOSP_DIR="${AOSP_DIR:-./aosp}"
+AOSP_DIR="${AOSP_DIR:-$AOSP_WORK}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-vdaosp:7.1}"
+NAS_HELPER="${NAS_HELPER:-$HOME/src"
 
-build_local() {
+build_local_nas() {
     WORK=/tmp/ministub-build
     rm -rf "$WORK"
     mkdir -p "$WORK/src"
@@ -60,9 +61,16 @@ build_local() {
 }
 
 if [ -d "$AOSP_DIR/out" ] && command -v docker >/dev/null 2>&1; then
-    build_local
+    build_local_nas
+elif [ -x "$NAS_HELPER" ]; then
+    echo "Delegating MiniStub build to build host..."
+    "$NAS_HELPER" "rm -rf /tmp/ministub-src && mkdir -p /tmp/ministub-src"
+    COPYFILE_DISABLE=1 tar -C "$SCRIPT_DIR" -cf - AndroidManifest.xml src build.sh | "$NAS_HELPER" "tar -C /tmp/ministub-src -xf -"
+    "$NAS_HELPER" "sh /tmp/ministub-src/build.sh"
+    "$NAS_HELPER" "cat /tmp/ministub-src/MiniStub.apk" > "$OUT_APK"
+    "$NAS_HELPER" "rm -rf /tmp/ministub-src"
 else
-    echo "ERROR: $AOSP_DIR/out and docker are required to build MiniStub.apk (set AOSP_DIR=/path/to/veradroid-aosp)." >&2
+    echo "ERROR: Neither local $AOSP_DIR + docker nor NAS_HELPER ($NAS_HELPER) available." >&2
     exit 1
 fi
 

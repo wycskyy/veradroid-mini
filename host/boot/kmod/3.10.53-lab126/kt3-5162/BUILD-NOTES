@@ -1,0 +1,4 @@
+binder.ko / uinput.ko / zram.ko for Kindle 8 (KT3) 3.10.53-lab126: Amazon Kindle_src_5.16.2.1.1_4097490002.tar.gz (linux-3.10.53)
+built with the device /proc/config.gz (identical on all 21 KT3 firmwares 5.12.1 - 5.16.2.1.1), no MODVERSIONS.
+binder: drivers/staging/android, device node vndbinder, put_user/get_user through copy_to/from_user (vd_uaccess.h).
+zram.ko = drivers/staging/zram + zsmalloc in one module. Emulator (kt3 5.16.2.1.1 / 5.14.1 / 5.12.1): insmod, bindertest, zram swap OK.

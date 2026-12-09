@@ -1,0 +1,3 @@
+binder.ko / zram.ko for the 3.0.35 kernels of firmware 5.6.x (PW2 / KT2 / PW3 / Voyage): PREEMPT + COMPAT_BRK but no DYNAMIC_DEBUG,
+so the shipped zram.ko does not load there. Amazon s 5.6.x GPL packages are gone (403): Amazon 5.16.2.1.1 linux-3.0.35 tree + the
+device config (Voyage 5.6.5); fieldcmp.py: every offset binder uses equals the device kernel. No emulator (the 5.6.x packages have no U-Boot).

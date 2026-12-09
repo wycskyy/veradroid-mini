@@ -37,9 +37,9 @@ props_apply() {
         orig=$(grep "^$kr|" "$po" | head -1 | cut -d'|' -f2-)
         if [ -n "$orig" ]; then
             or=$(props_repl "$orig")
-            sed -i "s|^$kr=.*|$or|" "$pf"
+            prop_sed_inplace "s|^$kr=.*|$or|" "$pf"
         else
-            sed -i "/^$kr=/d" "$pf"
+            prop_sed_inplace "/^$kr=/d" "$pf"
         fi
         sed -i "/^$kr|/d" "$po"; n=$((n + 1)); t "props: $k restored${orig:+ ($orig)}"
     done
@@ -52,7 +52,7 @@ props_apply() {
         grep -qxF -- "$kv" "$pf" && continue
         if grep -q "^$kr=" "$pf"; then
             kvr=$(props_repl "$kv")
-            sed -i "s|^$kr=.*|$kvr|" "$pf"
+            prop_sed_inplace "s|^$kr=.*|$kvr|" "$pf"
         else
             printf '%s\n' "$kv" >> "$pf"
         fi

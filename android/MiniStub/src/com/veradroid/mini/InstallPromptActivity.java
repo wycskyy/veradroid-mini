@@ -99,6 +99,16 @@ public class InstallPromptActivity extends Activity {
         btnRetry.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                KfbBridge.sendCmd("rescan_apks");
+                mShowingInstalling = null;
+                if (mHeadingView != null) {
+                    mHeadingView.setText("正在重新检测安装包...");
+                }
+                if (mBodyView != null) {
+                    mBodyView.setText("已触发后台重新扫描 veradroid-mini/apks 与 veradroid-mini-apks，请稍候...");
+                }
+                mHandler.removeCallbacks(mPollRunnable);
+                mHandler.postDelayed(mPollRunnable, 1000L);
                 updateState();
             }
         });
@@ -184,7 +194,7 @@ public class InstallPromptActivity extends Activity {
                 mBodyView.setText("已检测到微信读书安装包，正在后台自动安装与编译优化（老机型首次约需 1–3 分钟）。安装完成后将自动进入阅读界面，请耐心等待，切勿断电或重启。");
             } else {
                 mHeadingView.setText("未检测到微信读书安装包");
-                mBodyView.setText("请通过 USB 将微信读书 APK 放入 Kindle 的 veradroid-mini-apks 文件夹后重启，或通过控制面板安装。");
+                mBodyView.setText("请通过 USB 将微信读书 APK 放入 Kindle 的 veradroid-mini/apks 或 veradroid-mini-apks 文件夹后点「重新检测」，或通过控制面板安装。");
             }
         }
         return false;

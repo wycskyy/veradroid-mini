@@ -1,0 +1,720 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# VeraDroid Mini Unified Manager (Kindle-side CLI + Interactive Menu + KUAL)
+# BusyBox ash / POSIX sh compatible.
+set -u
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+export PATH
+
+VD=${VD:-/mnt/base-us/veradroid-mini}
+SYS=${SYS:-/mnt/base-us/system/veradroid-mini}
+SYSTEM_IMG=${SYSTEM_IMG:-/mnt/base-us/veradroid-mini-sys.img}
+W=${W:-/dev/shm/veradroid-mini}
+US_ROOT=${US_ROOT:-/mnt/us}
+BASE_US=${BASE_US:-/mnt/base-us}
+MAINLINE_VD=${MAINLINE_VD:-/mnt/base-us/veradroid}
+DIAG_REPORT=${DIAG_REPORT:-$US_ROOT/veradroid-mini-diag-report.txt}
+MINI_LATEST_MIRROR=${MINI_LATEST_MIRROR:-https://dl.wenjin.jp/static/mini-latest.json}
+MINI_LATEST_URL=${MINI_LATEST_URL:-https://veradroid.wenjin.jp/static/mini-latest.json}
+MINI_BOOTSTRAP_MIRROR=${MINI_BOOTSTRAP_MIRROR:-https://dl.wenjin.jp/static/bootstrap-mini.sh}
+MINI_BOOTSTRAP_URL=${MINI_BOOTSTRAP_URL:-https://veradroid.wenjin.jp/static/bootstrap-mini.sh}
+DIAG_URL=${DIAG_URL:-https://veradroid.wenjin.jp/api/diag/upload}
+DRY_RUN=${DRY_RUN:-0}
+
+# --- Screen & Output Helpers ---
+FBINK_BIN=
+for _c in "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
+    [ -n "$_c" ] && [ -x "$_c" ] && { FBINK_BIN=$_c; break; }
+done
+FONT_BIN=
+for _f in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium.ttf /usr/java/lib/fonts/MYingHeiSMedium.ttf; do
+    [ -f "$_f" ] && { FONT_BIN=$_f; break; }
+done
+
+# 诊断上传只发匿名 ID：保留前 6 位（机型代码，用来认机型），其余换成加盐哈希。以前直接发完整序列号（2026-12-07 审计）
+vd_diag_anon_id() {
+    _va_r=$1
+    case "$_va_r" in ''|unknown|mini-unknown) printf '%s\n' "$_va_r"; return 0 ;; esac
+    [ "${#_va_r}" -le 8 ] && { printf '%s\n' "$_va_r"; return 0; }
+    _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | sha256sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | md5sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=x
+    printf '%s%s\n' "$(printf '%s' "$_va_r" | cut -c1-6)" "$_va_h"
+}
+say() {
+    _msg=$1
+    _en=${2:-$1}
+    printf '%s\n' "$_msg"
+    if [ "${MGR_NO_EINK:-0}" != 1 ] && [ ! -t 1 ]; then
+        if [ -n "$FBINK_BIN" ] && [ -x "$FBINK_BIN" ] && [ -n "$FONT_BIN" ]; then
+            "$FBINK_BIN" -q -c -t regular="$FONT_BIN",px=24,top=36,left=28,right=28 "$_msg" >/dev/null 2>&1 && return 0
+        fi
+        if command -v eips >/dev/null 2>&1; then
+            eips -c >/dev/null 2>&1 || true
+            eips 1 3 "$_en" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+run_t() { # seconds cmd...
+    _sec=$1; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_sec" "$@" 2>/dev/null
+    else
+        "$@" 2>/dev/null
+    fi
+}
+
+detect_family() {
+    if [ -n "${MINI_FAMILY:-}" ]; then echo "$MINI_FAMILY"; return 0; fi
+    case "$(uname -r 2>/dev/null)" in
+        3.*|4.1.*) echo legacy ;;
+        4.9.*)     echo k49 ;;
+        5.*|6.*)   echo pw6 ;;
+        *)         echo k49 ;;
+    esac
+}
+
+detect_model() {
+    if [ -n "${MINI_MODEL:-}" ]; then echo "$MINI_MODEL"; return 0; fi
+    if [ -r "$SYS/model" ]; then
+        _m=$(cat "$SYS/model" 2>/dev/null | tr -cd 'a-z0-9_-')
+        [ -n "$_m" ] && { echo "$_m"; return 0; }
+    fi
+    if [ -r "$W/submodel" ]; then
+        _m=$(cat "$W/submodel" 2>/dev/null | tr -cd 'a-z0-9_-')
+        [ -n "$_m" ] && { echo "$_m"; return 0; }
+    fi
+    _sn=
+    [ -r /proc/usid ] && _sn=$(tr -cd 'A-Za-z0-9' < /proc/usid 2>/dev/null || true)
+    [ -z "$_sn" ] && command -v idme >/dev/null 2>&1 && _sn=$(idme -g serial 2>/dev/null | tr -cd 'A-Za-z0-9' || true)
+    _u6=$(printf '%s' "$_sn" | cut -c1-6)
+    _sn3=$(printf '%s' "$_sn" | cut -c4-6)
+    case "$_sn3" in
+        33W|33X) echo pw6; return 0 ;;
+        5R0|5R1|5R2|5R3|5R4|5R5|65N|65P|65Q) echo pw7; return 0 ;;
+        6HQ|6HR|6HN|6HP|5W6|5W5|56T|56S|56U|56V) echo kt7; return 0 ;;
+        4PG|4PE|4PL|4F8|4FA|454) echo ks3; return 0 ;;
+        4VX|4PF|4PH|4F9|4FB|46P) echo ksc; return 0 ;;
+        27J|2BL|263|227|2BM|23L|23M|270) echo ks; return 0 ;;
+        3V0|3V1|3X5|3UV|3X4|3X3|41E|410|3XE) echo ks2; return 0 ;;
+    esac
+    case "$_u6" in
+        G000P1|G000S1|G000SA|G000S2) echo oa2; return 0 ;;
+        G000PP) echo pw4; return 0 ;;
+        G000WL|G000WM|G000WN|G000WP|G000WQ|G0011L) echo ko3; return 0 ;;
+        G090G1|G090LK|G090KB) echo pw3; return 0 ;;
+        G000K9) echo kt3; return 0 ;;
+        G0910L) echo kt4; return 0 ;;
+        G0B0GC) echo oa1; return 0 ;;
+        B01309) echo kv; return 0 ;;
+        B05A22|901700) echo pw2; return 0 ;;
+        90C606) echo kt2; return 0 ;;
+        G001PX|G001LG) echo pw5; return 0 ;;
+        G6G3KM) echo kt6; return 0 ;;
+    esac
+    _res=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
+    _bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null || true)
+    case "$(uname -r 2>/dev/null)" in
+        3.*)
+            case "$(cut -c1-3 /proc/board_id 2>/dev/null || true)" in
+                027|02A|02E|02F) echo pw2; return 0 ;;
+                01A|01B|025|026|047|048) echo kv; return 0 ;;
+                051|052|053|054|055|056) echo kt2; return 0 ;;
+                091|092|093|094|095|096) echo kt3; return 0 ;;
+                067|068|13G) echo pw3; return 0 ;;
+                078|079|07F) echo oa1; return 0 ;;
+            esac ;;
+        4.9.*)
+            case "${_res%%,*}" in
+                1236|1248) echo pw5; return 0 ;;
+                1860|1872|2480) echo ks; return 0 ;;
+                1072) case "$(stat -f -c %T /mnt/base-us 2>/dev/null || true)" in vfat|msdos) echo kt5; return 0 ;; *) echo kt6; return 0 ;; esac ;;
+            esac ;;
+        5.*|6.*)
+            [ "$_bpp" = 32 ] && { echo cs; return 0; }
+            case "${_res%%,*}" in 1272) echo pw6; return 0 ;; 1072|1088) echo kt7; return 0 ;; *) echo pw7; return 0 ;; esac ;;
+    esac
+    detect_family
+}
+
+masked_serial() {
+    _s=
+    [ -r /proc/usid ] && _s=$(cat /proc/usid 2>/dev/null | tr -cd 'A-Za-z0-9')
+    if [ -z "$_s" ] && command -v idme >/dev/null 2>&1; then
+        _s=$(idme -g serial 2>/dev/null | tr -cd 'A-Za-z0-9')
+    fi
+    if [ "${#_s}" -ge 8 ]; then
+        printf '%s****%s' "$(printf '%s' "$_s" | cut -c1-4)" "$(printf '%s' "$_s" | sed 's/.*\(....\)$/\1/')"
+    elif [ -n "$_s" ]; then
+        printf '****'
+    else
+        printf 'unknown'
+    fi
+}
+
+sha256_of() {
+    [ -r "$1" ] || { echo missing; return 0; }
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    else
+        echo unavailable
+    fi
+}
+
+fetch_text() { # primary_url fallback_url
+    _u1=$1; _u2=${2:-}
+    for _u in "$_u1" "$_u2"; do
+        [ -n "$_u" ] || continue
+        _out=$(curl -fsSL --connect-timeout 10 --max-time 25 "$_u" 2>/dev/null) && [ -n "$_out" ] && { printf '%s\n' "$_out"; return 0; }
+        _out=$(curl -kfsSL --connect-timeout 10 --max-time 25 "$_u" 2>/dev/null) && [ -n "$_out" ] && { printf '%s\n' "$_out"; return 0; }
+    done
+    return 1
+}
+
+json_str() { # json_text key
+    printf '%s\n' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+local_build() {
+    # $VD/build 才是 Mini 的 build（0.4.x）；version 文件是产品版本，一直是 0.1.0（诊断全报 0.1.0、check-update 永远提示有新版；2026-12-07 审计）
+    for _vf in "$VD/build" "$VD/boot/mini-build" "$SYS/version" "$VD/version"; do
+        if [ -r "$_vf" ]; then
+            _v=$(cat "$_vf" 2>/dev/null | tr -cd '0-9A-Za-z._-')
+            [ -n "$_v" ] && { echo "$_v"; return 0; }
+        fi
+    done
+    if [ -r "$VD/boot/veradroid.sh" ]; then
+        _v=$(sed -n 's/^MINI_BUILD=\([0-9.]*\).*/\1/p' "$VD/boot/veradroid.sh" 2>/dev/null | head -n 1)
+        [ -n "$_v" ] && { echo "$_v"; return 0; }
+    fi
+    echo "not-installed"
+}
+
+effective_cfg() { # key default
+    _k=$1; _def=$2; _val=
+    for _cf in "$VD/boot/mini-config.conf" "$SYS/settings.conf"; do
+        [ -r "$_cf" ] || continue
+        _line=$(grep -E "^($_k=|: \"\$\{$_k:=)" "$_cf" 2>/dev/null | tail -n 1 || true)
+        case "$_line" in
+            "$_k="*) _val=${_line#*=}; _val=$(printf '%s' "$_val" | sed 's/[[:space:]]*#.*$//; s/^"//; s/"$//') ;;
+            *":=\"\${$_k:="*) ;;
+            ": \"\${$_k:="*) _val=$(printf '%s' "$_line" | sed "s/^: \"\${$_k:=//; s/}\"$//") ;;
+        esac
+    done
+    printf '%s' "${_val:-$_def}"
+}
+
+# --- 1. Status ---
+cmd_status() {
+    _fam=$(detect_family); _mod=$(detect_model); _ver=$(local_build)
+    _run="stopped"
+    [ -f "$W/pid" ] && kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null && _run="running"
+    _coex="none"
+    [ -d "$MAINLINE_VD" ] || [ -f "$BASE_US/veradroid.img" ] && _coex="mainline-present"
+    say "VeraDroid Mini 状态 | 机型: $_mod ($_fam) | 版本: $_ver | 容器: $_run | 主线共存: $_coex" \
+        "Mini Status | model=$_mod($_fam) ver=$_ver state=$_run coex=$_coex"
+}
+
+# --- 2. Install (retain user data) ---
+cmd_install() {
+    _fam=$(detect_family); _mod=$(detect_model)
+    say "正在检查 VeraDroid Mini 安装环境 ($_mod/$_fam)..." "Checking Mini install env ($_mod/$_fam)..."
+    if [ -d "$MAINLINE_VD" ] || [ -f "$BASE_US/veradroid.img" ]; then
+        say "提示：检测到完整版 VeraDroid ($MAINLINE_VD)，Mini 与完整版相互独立，请勿同时运行。" \
+            "Note: Full VeraDroid detected; do not run simultaneously."
+    fi
+    _bs=
+    for _cand in "$VD/bootstrap-mini.sh" "$US_ROOT/documents/bootstrap-mini.sh" "$US_ROOT/bootstrap-mini.sh"; do
+        [ -f "$_cand" ] && { _bs=$_cand; break; }
+    done
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN] install: model=$_mod fam=$_fam bootstrap=${_bs:-download}"
+        return 0
+    fi
+    if [ -z "$_bs" ]; then
+        _bs="/tmp/bootstrap-mini.$$.sh"
+        fetch_text "$MINI_BOOTSTRAP_MIRROR" "$MINI_BOOTSTRAP_URL" > "$_bs" || {
+            rm -f "$_bs"
+            say "下载 bootstrap-mini.sh 失败，请检查网络连接。" "Failed to download bootstrap-mini.sh"
+            return 1
+        }
+        chmod +x "$_bs"
+    fi
+    sh "$_bs"
+}
+
+# --- 3. Clean Install ---
+cmd_clean_install() {
+    say "正在执行 VeraDroid Mini 彻底清理并重新安装..." "Running Mini clean install..."
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN] clean-install: would stop container, unmount loops, remove $SYSTEM_IMG and $VD/boot, then install"
+        return 0
+    fi
+    [ -x "$VD/boot/stop.sh" ] && sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
+    umount -l "$SYS" 2>/dev/null || true
+    rm -f "$SYSTEM_IMG" "$VD/veradroid-mini-sys.img" 2>/dev/null || true
+    rm -rf "$VD/boot" "$VD/tmp" "$W" 2>/dev/null || true
+    cmd_install
+}
+
+# --- 4. Check Update (read-only) ---
+cmd_check_update() {
+    _fam=$(detect_family); _cur=$(local_build)
+    _json=$(fetch_text "$MINI_LATEST_MIRROR" "$MINI_LATEST_URL") || {
+        say "检查更新失败：无法连接 mini-latest.json（dl.wenjin.jp / veradroid.wenjin.jp）" \
+            "Update check failed: cannot reach mini-latest.json"
+        return 1
+    }
+    _rem=$(json_str "$_json" "build")
+    _sq_key="sqsh_${_fam}_sha256"
+    _rem_sq=$(json_str "$_json" "$_sq_key")
+    _rem_boot=$(json_str "$_json" "boot_sha256")
+    # 安装器 / OTA 把 system.sqsh 放在系统镜像里（$SYS），不在 $VD（以前看错地方，sqsh 更新检查永远跳过；2026-12-07 审计）
+    _loc_sq=$(sha256_of "$SYS/system.sqsh")
+    _notes=$(json_str "$_json" "notes")
+    _status="已是最新"
+    if [ -n "$_rem" ] && [ "$_cur" != "$_rem" ]; then
+        _status="发现新版本 ($_cur -> $_rem)"
+    elif [ -n "$_rem_sq" ] && [ "$_loc_sq" != "missing" ] && [ "$_loc_sq" != "$_rem_sq" ]; then
+        _status="检测到系统镜像更新 (system.sqsh)"
+    fi
+    printf '=== VeraDroid Mini 更新检查 ===\n'
+    printf '本地版本:   %s\n' "$_cur"
+    printf '云端版本:   %s\n' "${_rem:-unknown}"
+    printf '设备家族:   %s\n' "$_fam"
+    printf 'boot SHA:   %s\n' "${_rem_boot:-n/a}"
+    printf '本地 sqsh:  %s\n' "$_loc_sq"
+    printf '云端 sqsh:  %s\n' "${_rem_sq:-n/a}"
+    printf '状态:       %s\n' "$_status"
+    [ -n "$_notes" ] && printf '更新说明:   %s\n' "$_notes"
+    say "Mini 更新检查：$_status (本地=$_cur / 云端=${_rem:-?})" "Mini check-update: $_cur -> ${_rem:-?}"
+    return 0
+}
+
+# --- 5. Update (OTA) ---
+cmd_update() {
+    say "正在检查并执行 VeraDroid Mini 在线更新..." "Running Mini online OTA update..."
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN] update: would invoke mini_update_run via $MINI_LATEST_MIRROR"
+        return 0
+    fi
+    if [ -r "$VD/boot/lib/mini-update.sh" ]; then
+        # Source common helpers if available and run built-in OTA
+        (
+            [ -r "$VD/boot/lib/common.sh" ] && . "$VD/boot/lib/common.sh"
+            . "$VD/boot/lib/mini-update.sh"
+            mini_update_run
+        )
+        return $?
+    fi
+    cmd_install
+}
+
+# --- 6. Uninstall ---
+cmd_uninstall() {
+    say "正在卸载 VeraDroid Mini 并恢复 Kindle 环境..." "Uninstalling VeraDroid Mini..."
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN] uninstall: stop container, release loops/mounts, reset preventScreenSaver=0, clear wifi.sleepoff/useroff, remove $SYSTEM_IMG, $VD, $SYS, $US_ROOT/documents/VeraDroid-Mini.sh, KUAL entries"
+        return 0
+    fi
+    if [ -x "$VD/boot/uninstall.sh" ]; then
+        sh "$VD/boot/uninstall.sh"
+    else
+        [ -x "$VD/boot/stop.sh" ] && sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
+        for _mp in "$SYS/data/media/0/Fonts" "$SYS/system" "$SYS"; do
+            umount -l "$_mp" 2>/dev/null || true
+        done
+        rm -f "$W/wifi.sleepoff" "$W/wifi.useroff" "$W/wifi.idleoff" 2>/dev/null || true
+        command -v lipc-set-prop >/dev/null 2>&1 && {
+            run_t 5 lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 || true
+        }
+        rm -f "$SYSTEM_IMG" "$US_ROOT/documents/VeraDroid-Mini.sh" "$US_ROOT/documents/VeraDroid-Mini-Install.sh" 2>/dev/null || true
+        rm -rf "$VD" "$SYS" "$W" "$US_ROOT/extensions/VeraDroid-Mini" "$US_ROOT/extensions/veradroid-mini-manager" 2>/dev/null || true
+    fi
+    # 不管走哪条卸载路径：把旧版本留下的 wifid enable=0 交还 Kindle（否则卸载后原系统 Wi-Fi 仍打不开）
+    if command -v lipc-set-prop >/dev/null 2>&1 && [ "$(run_t 4 lipc-get-prop com.lab126.wifid enable | tr -d ' \r\n')" = 0 ]; then
+        run_t 5 lipc-set-prop -i com.lab126.wifid enable 1 || true
+        say "已恢复 Kindle 原系统 Wi-Fi（wifid enable=1）。" "Restored Kindle Wi-Fi (wifid enable=1)."
+    fi
+    say "VeraDroid Mini 已卸载完成。" "VeraDroid Mini uninstalled."
+}
+
+# --- 7. Diagnose (ULTRA-DETAILED) ---
+cmd_diagnose() {
+    _fam=$(detect_family); _mod=$(detect_model); _ver=$(local_build)
+    _ok=0; _warn=0; _fail=0
+    _rpt="$DIAG_REPORT"
+    mkdir -p "$(dirname "$_rpt")" 2>/dev/null || true
+    {
+        echo "========================================================"
+        echo "  VeraDroid Mini 深度诊断报告 (Ultra-Detailed Diagnose)"
+        echo "========================================================"
+        echo "生成时间: $(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || date)"
+        echo ""
+        echo "[1] 设备与内核"
+        echo "  机型 / 家族: $_mod / $_fam"
+        echo "  序列号(脱敏): $(masked_serial)"
+        echo "  固件版本: $(cat /etc/prettyversion.txt 2>/dev/null | head -n 1 || echo unknown)"
+        echo "  内核: $(uname -r -v 2>/dev/null || uname -a)"
+        echo "  CPU 核心数: $(grep -c '^processor' /proc/cpuinfo 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+        if [ -r /proc/meminfo ]; then
+            awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "  %s %s %s\n",$1,$2,$3}' /proc/meminfo 2>/dev/null
+        fi
+        # 老内核（3.0 / 3.10 / 4.1）的模块只提供 vndbinder（Kindle 自己不用 binder），只看 /dev/binder 会把好好的模块报成 missing（#815）
+        _binder=
+        grep -qw vndbinder /proc/misc 2>/dev/null && _binder="vndbinder"
+        grep -qw binder /proc/filesystems 2>/dev/null && _binder="${_binder:+$_binder+}binderfs"
+        [ -z "$_binder" ] && [ -e /dev/binder ] && _binder="dev-binder-only"
+        [ -n "$_binder" ] || _binder="missing"
+        grep -q "^binder " /proc/modules 2>/dev/null && _binder="$_binder(module-loaded, refcnt $(cat /sys/module/binder/refcnt 2>/dev/null))"
+        echo "  Binder 状态: $_binder"
+
+        echo ""
+        echo "[2] 安装与主线共存检查"
+        echo "  Mini 版本: $_ver"
+        echo "  VD 目录: $VD ($([ -d "$VD" ] && echo exists || echo missing))"
+        echo "  系统镜像: $SYSTEM_IMG ($([ -f "$SYSTEM_IMG" ] && ls -lh "$SYSTEM_IMG" 2>/dev/null | awk '{print $5}' || echo missing))"
+        if [ -d "$MAINLINE_VD" ] || [ -f "$BASE_US/veradroid.img" ]; then
+            echo "  [WARN] 检测到主线 VeraDroid 共存 ($MAINLINE_VD)"
+        else
+            echo "  [OK] 无主线共存冲突"
+        fi
+        _free_mb=$(df -Pm "$BASE_US" 2>/dev/null | awk 'NR==2{print $4; exit}')
+        echo "  $BASE_US 剩余: ${_free_mb:-?} MB（首次安装需 >= 1500 MB）"
+        if [ ! -f "$SYSTEM_IMG" ] && [ "${_free_mb:-0}" -gt 0 ] 2>/dev/null && [ "${_free_mb:-0}" -lt 1500 ] 2>/dev/null; then
+            echo "  [FAIL] 剩余空间不足 1500 MB，安装器会拒绝安装：请先删书或旧安装包"
+        fi
+        if [ -r "$VD/logs/install.log" ]; then
+            echo "  安装日志 install.log 最后 15 行:"
+            tail -n 15 "$VD/logs/install.log" 2>/dev/null | sed 's/^/    /'
+        elif [ ! -f "$SYSTEM_IMG" ]; then
+            echo "  [INFO] 没有 install.log：安装器可能从未运行（KUAL 菜单未触发或下载安装器失败）"
+        fi
+
+        echo ""
+        echo "[3] system.sqsh 压缩与块大小检查"
+        _sq="$SYS/system.sqsh"
+        if [ -f "$_sq" ]; then
+            _sq_sz=$(wc -c < "$_sq" 2>/dev/null | tr -d ' ')
+            _sq_mg=$(dd if="$_sq" bs=1 count=4 2>/dev/null | tr -cd 'A-Za-z0-9')
+            echo "  路径: $_sq (${_sq_sz} B, magic=${_sq_mg:-?}, sha256=$(sha256_of "$_sq"))"
+            if command -v unsquashfs >/dev/null 2>&1; then
+                unsquashfs -s "$_sq" 2>/dev/null | grep -iE 'Compression|Block size|Filesystem' | sed 's/^/  /' || true
+            fi
+        else
+            if grep -q " $SYS " /proc/mounts 2>/dev/null; then echo "  [WARN] $_sq 不存在（系统镜像已挂载）"
+            else echo "  [INFO] 系统镜像未挂载（Mini 没在运行），跳过 system.sqsh 检查"; fi
+        fi
+
+        echo ""
+        echo "[4] 核心二进制校验与实时进程"
+        for _b in vdd vdminipanel veradroid-epd veradroid-input slirp4netns fbink; do
+            echo "  $_b: $(sha256_of "$VD/bin/$_b")"
+        done
+        echo "  实时进程:"
+        ps 2>/dev/null | grep -E 'vdd|vdmemd|vdminipanel|veradroid-epd|veradroid-input|slirp4netns' | grep -v grep | sed 's/^/    /' || true
+
+        echo ""
+        echo "[5] 生效配置不变量"
+        _single=$(effective_cfg SINGLE_APP com.tencent.weread.eink)
+        echo "  SINGLE_APP=$_single"
+        echo "  VDMEMD=$(effective_cfg VDMEMD 0)"
+        echo "  KFB_SMOOTH=$(effective_cfg KFB_SMOOTH 2)"
+        echo "  KFB_MODE=$(effective_cfg KFB_MODE 0)"
+        echo "  KFB_ONEPAGE=$(effective_cfg KFB_ONEPAGE auto)"
+        echo "  KFB_RGB565=$(effective_cfg KFB_RGB565 auto)"
+        echo "  KFB_HZ=$(effective_cfg KFB_HZ auto)"
+        echo "  SLEEP_WIFI_OFF=$(effective_cfg SLEEP_WIFI_OFF 0)"
+        echo "  CACHE_DEDUP_S=$(effective_cfg CACHE_DEDUP_S 30)"
+
+        echo ""
+        echo "[6] 挂载、磁盘与 Loop 状态"
+        df -h "$US_ROOT" "$BASE_US" "$SYS" 2>/dev/null | sed 's/^/  /' || df -h 2>/dev/null | head -n 8 | sed 's/^/  /'
+        df -i "$SYS" 2>/dev/null | sed 's/^/  /' || true
+        command -v losetup >/dev/null 2>&1 && losetup -a 2>/dev/null | sed 's/^/  /' || true
+
+        echo ""
+        echo "[7] 网络、DNS、镜像延迟与时区"
+        if command -v lipc-get-prop >/dev/null 2>&1; then
+            echo "  wifid enable: $(run_t 4 lipc-get-prop com.lab126.wifid enable || echo err)"
+            echo "  cmState: $(run_t 4 lipc-get-prop -s com.lab126.wifid cmState || echo err)"
+        fi
+        [ -f "$W/wifi.sleepoff" ] && echo "  [WARN] 残留 $W/wifi.sleepoff"
+        [ -f "$W/wifi.useroff" ] && echo "  [INFO] 存在 $W/wifi.useroff"
+        echo "  时区: $(date +%Z%z 2>/dev/null) / $(cat /var/local/system/tz 2>/dev/null || echo n/a)"
+        if [ "${DIAG_SKIP_NET:-0}" != 1 ] && command -v curl >/dev/null 2>&1; then
+            for _h in https://veradroid.wenjin.jp/static/mini-latest.json https://veradroid.wenjin.jp/status; do
+                _lat=$(curl -o /dev/null -sS -w 'http=%{http_code} total=%{time_total}s' --connect-timeout 5 --max-time 8 "$_h" 2>/dev/null || echo "unreachable")
+                echo "  探测 $_h -> $_lat"
+            done
+        fi
+
+        echo ""
+        echo "[8] 电源、休眠与唤醒源"
+        if command -v lipc-get-prop >/dev/null 2>&1; then
+            echo "  battLevel=$(run_t 4 lipc-get-prop com.lab126.powerd battLevel || echo ?) isCharging=$(run_t 4 lipc-get-prop com.lab126.powerd isCharging || echo ?) preventScreenSaver=$(run_t 4 lipc-get-prop com.lab126.powerd preventScreenSaver || echo ?)"
+        fi
+        command -v powerd_test >/dev/null 2>&1 && run_t 4 powerd_test -s | head -n 20 | sed 's/^/  /' || true
+        if [ -r /sys/kernel/debug/wakeup_sources ]; then
+            echo "  Active wakeup_sources:"
+            awk 'NR==1 || $6+0 > 0' /sys/kernel/debug/wakeup_sources 2>/dev/null | head -n 15 | sed 's/^/    /'
+        elif [ -r /proc/wakelocks ]; then
+            echo "  Active wakelocks:"
+            awk 'NR==1 || $7+0 > 0' /proc/wakelocks 2>/dev/null | head -n 15 | sed 's/^/    /'
+        fi
+
+        echo ""
+        echo "[9] 单应用 AOT 与 WeRead 目录权限"
+        _odex=$(ls -lh "$SYS/data/app/${_single}"*/oat/arm/base.odex 2>/dev/null | head -n 1 || true)
+        echo "  ${_single} base.odex: ${_odex:-missing}"
+        for _pkg in "$_single" com.tencent.weread.eink com.tencent.weread; do
+            _fdir="$SYS/data/data/$_pkg/files"
+            if [ -d "$_fdir" ]; then
+                echo "  $_fdir: $(ls -ld "$_fdir" 2>/dev/null)"
+            fi
+        done
+
+        echo ""
+        echo "[10] 近期异常统计 (OOM / ANR / FATAL / EROFS)"
+        _vlog="$VD/logs/veradroid.log"
+        [ -f "$_vlog" ] || _vlog="$SYS/veradroid.log"
+        if [ -r "$_vlog" ]; then
+            echo "  veradroid.log: OOM=$(grep -ciE 'out of memory|oom' "$_vlog" 2>/dev/null || true) ANR=$(grep -ci 'ANR' "$_vlog" 2>/dev/null || true) FATAL=$(grep -ci 'FATAL' "$_vlog" 2>/dev/null || true) EROFS=$(grep -ci 'read-only file system|EROFS' "$_vlog" 2>/dev/null || true)"
+        else
+            echo "  veradroid.log: 未找到"
+        fi
+        if command -v dmesg >/dev/null 2>&1; then
+            echo "  dmesg errors: $(dmesg 2>/dev/null | grep -ciE 'oom|panic|oops|ext4-fs error|squashfs error|i/o error' || echo 0)"
+        fi
+    } > "$_rpt"
+
+    _warns=$(grep -c '\[WARN\]' "$_rpt" 2>/dev/null || true); _warns=${_warns:-0}
+    _fails=$(grep -c '\[FAIL\]' "$_rpt" 2>/dev/null || true); _fails=${_fails:-0}
+    if [ "$_fails" -gt 0 ]; then _lvl="RED(异常)"; elif [ "$_warns" -gt 0 ]; then _lvl="YELLOW(告警:$_warns)"; else _lvl="GREEN(正常)"; fi
+    say "Mini 诊断完成 [$_lvl] | 报告已保存: $_rpt" "Mini Diagnose [$_lvl] saved to $_rpt"
+    return 0
+}
+
+# --- 8. Upload Log (Privacy-Safe) ---
+cmd_upload_log() {
+    cmd_diagnose || true
+    _tmp="/tmp/vd-mini-upload.$$"
+    _tgz="/tmp/vd-mini-diag.$$.tgz"
+    rm -rf "$_tmp" "$_tgz"
+    mkdir -p "$_tmp"
+    cp -f "$DIAG_REPORT" "$_tmp/mini-diag-report.txt" 2>/dev/null || true
+    [ -r "$VD/logs/install.log" ] && tail -c 262144 "$VD/logs/install.log" > "$_tmp/install.log" 2>/dev/null || true
+    df -Pm > "$_tmp/df-m.txt" 2>/dev/null || true
+    for _lf in "$VD/logs/veradroid.log" "$VD/logs/veradroid.log.1" "$VD/logs/veradroid.log.prev" "$SYS/veradroid.log" "$W/epd.log" "$W/input.log"; do
+        [ -f "$_lf" ] && cp -f "$_lf" "$_tmp/$(basename "$_lf")" 2>/dev/null || true
+    done
+    # Strictly privacy-safe configs only (NO books, NO Wi-Fi PSKs, NO WeRead cookies/accounts)
+    for _cf in "$VD/boot/mini-config.conf" "$SYS/settings.conf" "$SYS/settings.app" "$SYS/data/system/packages.list"; do
+        [ -f "$_cf" ] && cp -f "$_cf" "$_tmp/$(basename "$_cf")" 2>/dev/null || true
+    done
+    ps > "$_tmp/ps.txt" 2>/dev/null || true
+    free > "$_tmp/free.txt" 2>/dev/null || true
+    df -h > "$_tmp/df.txt" 2>/dev/null || true
+    mount > "$_tmp/mount.txt" 2>/dev/null || true
+    dmesg > "$_tmp/dmesg.txt" 2>/dev/null || true
+    command -v powerd_test >/dev/null 2>&1 && run_t 4 powerd_test -s > "$_tmp/powerd.txt" || true
+    cat /sys/kernel/debug/wakeup_sources > "$_tmp/wakeup_sources.txt" 2>/dev/null || cat /proc/wakelocks > "$_tmp/wakeup_sources.txt" 2>/dev/null || true
+
+    tar -czf "$_tgz" -C "$_tmp" . 2>/dev/null || { rm -rf "$_tmp" "$_tgz"; say "打包诊断日志失败" "Diag tar failed"; return 1; }
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN] upload-log: archive=$_tgz ($(wc -c < "$_tgz" | tr -d ' ') B) -> $DIAG_URL"
+        rm -rf "$_tmp" "$_tgz"
+        return 0
+    fi
+    _id=$(cat "$SYS/device-id" 2>/dev/null | tr -cd '0-9A-Za-z' | cut -c1-40)
+    [ -n "$_id" ] || _id=$(masked_serial | tr -cd '0-9A-Za-z')
+    _id=$(vd_diag_anon_id "$_id")
+    _mod="mini-$(detect_model)"
+    _ver=$(local_build)
+    _r=$(curl -sS --connect-timeout 20 --max-time 120 -H "Expect:" \
+        -F "device_id=$_id" -F "model=$_mod" -F "version=$_ver" -F "file=@$_tgz" \
+        "$DIAG_URL" 2>&1) || \
+    _r=$(curl -k -sS --connect-timeout 20 --max-time 120 -H "Expect:" \
+        -F "device_id=$_id" -F "model=$_mod" -F "version=$_ver" -F "file=@$_tgz" \
+        "$DIAG_URL" 2>&1)
+    _file=$(printf '%s' "$_r" | sed -n 's/.*"file"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]\{1,80\}\)".*/\1/p' | head -n 1)
+    rm -rf "$_tmp" "$_tgz"
+    if [ -n "$_file" ]; then
+        say "诊断日志上传成功！诊断编号: $_file" "Diag uploaded OK! ID: $_file"
+        return 0
+    fi
+    say "诊断日志上传失败: $(printf '%s' "$_r" | tr '\n' ' ' | cut -c1-100)" "Diag upload failed"
+    return 1
+}
+
+# --- 9. Optimize (One-Click Repair & Tune) ---
+cmd_optimize() {
+    _fixed=0
+    say "正在执行 VeraDroid Mini 一键优化与修复..." "Running Mini optimize & repair..."
+
+    # 1. WeRead / SINGLE_APP files dir ownership & permissions fix
+    _single=$(effective_cfg SINGLE_APP com.tencent.weread.eink)
+    for _pkg in "$_single" com.tencent.weread.eink com.tencent.weread; do
+        _pdir="$SYS/data/data/$_pkg"
+        [ -d "$_pdir" ] || continue
+        _fdir="$_pdir/files"
+        if [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY_RUN] optimize: check/fix $_fdir ownership & perms"
+        else
+            mkdir -p "$_fdir" 2>/dev/null || true
+            chmod 700 "$_fdir" 2>/dev/null || true
+            if [ -r "$SYS/data/system/packages.list" ]; then
+                _uid=$(awk -v p="$_pkg" '$1==p{print $2; exit}' "$SYS/data/system/packages.list" 2>/dev/null)
+                case "$_uid" in ''|*[!0-9]*) ;; *) chown "$_uid:$_uid" "$_fdir" 2>/dev/null || true ;; esac
+            fi
+        fi
+        _fixed=$((_fixed + 1))
+    done
+
+    # 2. Clean stale vmdl*.tmp & OTA/Android temp staging files
+    if [ -d "$SYS/data/app" ]; then
+        for _vtmp in "$SYS/data/app"/vmdl*.tmp; do
+            [ -e "$_vtmp" ] || continue
+            if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: rm -rf $_vtmp"
+            else rm -rf "$_vtmp" 2>/dev/null || true; fi
+            _fixed=$((_fixed + 1))
+        done
+    fi
+    # 安装 / 更新进行中（安装器持有 state/install.lock）时不碰 $VD/tmp：里面是正在下载的包和安装失败时留下的配置备份（2026-12-07 审计）
+    _otmp_vd="$VD/tmp"/*
+    { [ -d "$VD/state/install.lock" ] || ps w 2>/dev/null | grep -q "[b]ootstrap-mini\|[m]ini-update\|[V]eraDroid-Mini-Install"; } && _otmp_vd=
+    for _otmp in "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz "$VD/state"/ota-*.tar.gz $_otmp_vd; do
+        [ -e "$_otmp" ] || continue
+        if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: rm -rf $_otmp"
+        else rm -rf "$_otmp" 2>/dev/null || true; fi
+        _fixed=$((_fixed + 1))
+    done
+
+    # 3. Clear stuck wifi.sleepoff / wifi.useroff
+    for _wf in "$W/wifi.sleepoff" "$W/wifi.useroff" "$W/wifi.idleoff"; do
+        if [ -f "$_wf" ]; then
+            if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: rm -f $_wf"
+            else rm -f "$_wf" 2>/dev/null || true; fi
+            _fixed=$((_fixed + 1))
+        fi
+    done
+
+    # 3b. Kindle 原系统 Wi-Fi 被旧版本停用（wifid enable=0，重启也不恢复）：交还
+    if command -v lipc-get-prop >/dev/null 2>&1 && [ "$(run_t 4 lipc-get-prop com.lab126.wifid enable | tr -d ' \r\n')" = 0 ]; then
+        if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: lipc-set-prop com.lab126.wifid enable 1"
+        else run_t 5 lipc-set-prop -i com.lab126.wifid enable 1 || true; say "已恢复 Kindle 原系统 Wi-Fi。" "Restored Kindle Wi-Fi."; fi
+        _fixed=$((_fixed + 1))
+    fi
+
+    # 4. Reset preventScreenSaver=0
+    if command -v lipc-set-prop >/dev/null 2>&1; then
+        if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: lipc-set-prop preventScreenSaver 0"
+        else run_t 5 lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 || true; fi
+        _fixed=$((_fixed + 1))
+    fi
+
+    # 5. Sync shared /mnt/base-us/fonts -> $SYS/data/media/0/Fonts
+    if [ -d "$BASE_US/fonts" ] && [ -d "$SYS/data/media/0" ]; then
+        if [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY_RUN] optimize: sync $BASE_US/fonts -> $SYS/data/media/0/Fonts"
+        else
+            mkdir -p "$SYS/data/media/0/Fonts" 2>/dev/null || true
+            cp -rn "$BASE_US/fonts/"* "$SYS/data/media/0/Fonts/" 2>/dev/null || true
+        fi
+        _fixed=$((_fixed + 1))
+    fi
+
+    # 6. Cloud AOT auto-fetch for SINGLE_APP (if slim.sh provides aot_fetch_pkg)
+    if [ -r "$VD/boot/lib/slim.sh" ] && grep -q 'aot_fetch_pkg' "$VD/boot/lib/slim.sh" 2>/dev/null; then
+        if [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY_RUN] optimize: aot_fetch_pkg $_single"
+        else
+            ( . "$VD/boot/lib/slim.sh" 2>/dev/null && type aot_fetch_pkg >/dev/null 2>&1 && aot_fetch_pkg "$_single" ) || true
+        fi
+        _fixed=$((_fixed + 1))
+    fi
+
+    # 7. Clean colliding VeraDroid-WeRead.sh shortcut if Mini is active
+    # 只删 Mini 自己的那份（和 VeraDroid-Mini-Uninstall.sh 一样看内容）：完整版也有同名入口，以前一律删（2026-12-07 审计）
+    if [ -f "$US_ROOT/documents/VeraDroid-WeRead.sh" ] && [ -f "$US_ROOT/documents/VeraDroid-Mini.sh" ] \
+       && grep -q "/mnt/base-us/veradroid-mini/" "$US_ROOT/documents/VeraDroid-WeRead.sh" 2>/dev/null; then
+        if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] optimize: warn/clean colliding VeraDroid-WeRead.sh"
+        else rm -f "$US_ROOT/documents/VeraDroid-WeRead.sh" 2>/dev/null || true; fi
+        _fixed=$((_fixed + 1))
+    fi
+
+    say "Mini 一键优化完成 (已处理 ${_fixed} 项)" "Mini optimize done ($_fixed items)"
+    return 0
+}
+
+show_help() {
+    cat <<'EOF'
+VeraDroid Mini 统一管理工具 (veradroid-mini-manager.sh)
+用法: veradroid-mini-manager.sh [选项]
+  --status         查看当前状态与版本
+  --install        安装或修复安装（保留用户数据与设置）
+  --clean-install  彻底清理后重新安装
+  --check-update   只读检查在线更新（mini-latest.json）
+  --update         在线 OTA 更新（dl.wenjin.jp 镜像优先）
+  --uninstall      完整卸载并恢复 Kindle 原生环境
+  --diagnose       深度诊断并生成 /mnt/us/veradroid-mini-diag-report.txt
+  --upload-log     隐私安全打包上传诊断日志并显示诊断编号
+  --optimize       一键修复权限/清理临时文件/重置Wi-Fi与屏保/同步字体/拉取云端AOT
+  --help           显示本帮助
+无参数在终端运行时进入交互菜单。
+EOF
+}
+
+interactive_menu() {
+    while :; do
+        printf '\n=== VeraDroid Mini 管理菜单 ===\n'
+        printf '1. 查看状态 (--status)\n'
+        printf '2. 安装 / 保留数据重装 (--install)\n'
+        printf '3. 彻底重装 (--clean-install)\n'
+        printf '4. 检查更新 (--check-update)\n'
+        printf '5. 在线更新 (--update)\n'
+        printf '6. 深度诊断 (--diagnose)\n'
+        printf '7. 上传诊断日志 (--upload-log)\n'
+        printf '8. 一键优化与修复 (--optimize)\n'
+        printf '9. 完整卸载 (--uninstall)\n'
+        printf '0. 退出\n'
+        printf '请选择 [0-9]: '
+        read -r _ch || break
+        case "$_ch" in
+            1) cmd_status ;;
+            2) cmd_install ;;
+            3) cmd_clean_install ;;
+            4) cmd_check_update ;;
+            5) cmd_update ;;
+            6) cmd_diagnose ;;
+            7) cmd_upload_log ;;
+            8) cmd_optimize ;;
+            9) cmd_uninstall ;;
+            0|q|Q) break ;;
+            *) printf '无效选项: %s\n' "$_ch" ;;
+        esac
+    done
+}
+
+case "${1:-}" in
+    --status)        cmd_status ;;
+    --install)       cmd_install ;;
+    --clean-install) cmd_clean_install ;;
+    --check-update)  cmd_check_update ;;
+    --update)        cmd_update ;;
+    --uninstall)     cmd_uninstall ;;
+    --diagnose)      cmd_diagnose ;;
+    --upload-log)    cmd_upload_log ;;
+    --optimize)      cmd_optimize ;;
+    --help|-h)       show_help ;;
+    "")
+        if [ -t 0 ]; then interactive_menu; else cmd_status; fi ;;
+    *)
+        printf '未知参数: %s\n' "$1" >&2
+        show_help >&2
+        exit 2 ;;
+esac

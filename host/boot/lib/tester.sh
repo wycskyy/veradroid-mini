@@ -310,7 +310,7 @@ test_bundle() {
     dmesg 2>/dev/null | redact > "$o/dmesg-now.txt"
     cat /proc/last_kmsg 2>/dev/null | tail -n 400 | redact > "$o/last_kmsg.txt"
     for f in meminfo modules misc version cpuinfo; do cat /proc/$f > "$o/proc-$f.txt" 2>/dev/null; done
-    ls -laR $VD/kmod 2>/dev/null > "$o/kmod.txt"
+    ls -laR $VD/kmod $VD/boot/kmod 2>/dev/null > "$o/kmod.txt"
     free > "$o/free.txt" 2>/dev/null; df -k > "$o/df.txt" 2>/dev/null
     find "$o" -type f -size 0 -exec rm -f {} \; 2>/dev/null
     return 0

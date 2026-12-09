@@ -2,15 +2,15 @@
 # Standalone Micro-AOSP rootfs builder for VeraDroid Mini.
 # Supports three architecture/binder variants via ARCH_VARIANT:
 #   ARCH_VARIANT=a7 (default): Cortex-A53/A7 64-bit binder v8 (pw6) from AOSP kindle product output
-#                              -> $OUT_DIR/veradroid-mini-rootfs-a7.tar.gz
+#                              -> $WORK/veradroid-mini-rootfs-a7.tar.gz
 #   ARCH_VARIANT=k49:          Cortex-A7/A53 32-bit binder v7 (pw5/kt5/kt6/ks, kernel 4.9) from k49 rootfs
-#                              -> $OUT_DIR/veradroid-mini-rootfs-k49.tar.gz
+#                              -> $WORK/veradroid-mini-rootfs-k49.tar.gz
 #   ARCH_VARIANT=a9:           Cortex-A9 no-idiv 32-bit binder v7 (legacy PW2/PW3/KV/KO1) from legacy A9 rootfs
-#                              -> $OUT_DIR/veradroid-mini-rootfs-a9.tar.gz
+#                              -> $WORK/veradroid-mini-rootfs-a9.tar.gz
 #
 # Reads sources strictly read-only, stages in /tmp/mini-rootfs-stage.*,
 # removes VeraHome + unused system apps/media, installs MiniStub.apk + services-mini.jar,
-# trims Zygote preloaded-classes, and outputs to $OUT_DIR.
+# trims Zygote preloaded-classes, and outputs to $WORK/ (NEVER writes to /root/).
 #
 # Usage:
 #   ARCH_VARIANT=a7  sh builder/mk-mini-rootfs.sh [aosp_product_dir] [ministub_apk] [out_tar_gz]
@@ -20,18 +20,16 @@ set -e
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ARCH_VARIANT=${ARCH_VARIANT:-a7}
-AOSP_DIR="${AOSP_DIR:-./aosp}"
-OUT_DIR="${OUT_DIR:-./out}"
-RELEASES_DIR="${RELEASES_DIR:-./releases}"
+RELEASES_DIR=${RELEASES_DIR:-$CLOUD_DIR/releases}
 MINISTUB_APK=${2:-$SCRIPT_DIR/../android/MiniStub/MiniStub.apk}
 
 case "$ARCH_VARIANT" in
     a7|pw6)
-        OUT=${1:-$AOSP_DIR/out/target/product/kindle}
+        OUT=${1:-$AOSP_WORK/out/target/product/kindle}
         if [ "$ARCH_VARIANT" = "pw6" ]; then
-            OUT_TAR=${3:-$OUT_DIR/veradroid-mini-rootfs-pw6.tar.gz}
+            OUT_TAR=${3:-$WORK/veradroid-mini-rootfs-pw6.tar.gz}
         else
-            OUT_TAR=${3:-$OUT_DIR/veradroid-mini-rootfs-a7.tar.gz}
+            OUT_TAR=${3:-$WORK/veradroid-mini-rootfs-a7.tar.gz}
         fi
         ;;
     k49)
@@ -44,7 +42,7 @@ case "$ARCH_VARIANT" in
                 | grep -v -e '\.parts\.tar\.gz$' -e '\.patch\.tar\.gz$' \
                 | head -n 1 || true)
         fi
-        OUT_TAR=${3:-$OUT_DIR/veradroid-mini-rootfs-k49.tar.gz}
+        OUT_TAR=${3:-$WORK/veradroid-mini-rootfs-k49.tar.gz}
         ;;
     a9)
         if [ -n "${1:-}" ]; then
@@ -56,7 +54,7 @@ case "$ARCH_VARIANT" in
                 | grep -v -e '\.parts\.tar\.gz$' -e '\.patch\.tar\.gz$' \
                 | head -n 1 || true)
         fi
-        OUT_TAR=${3:-$OUT_DIR/veradroid-mini-rootfs-a9.tar.gz}
+        OUT_TAR=${3:-$WORK/veradroid-mini-rootfs-a9.tar.gz}
         ;;
     *)
         echo "ERROR: unsupported ARCH_VARIANT='$ARCH_VARIANT' (expected 'a7', 'pw6', 'k49', or 'a9')" >&2
@@ -119,7 +117,7 @@ done
 mkdir -p "$STAGE/storage/emulated/0"
 
 # Supplement modern CA certs if available (do not overwrite existing certs)
-CA=${CACERTS_EXTRA:-$AOSP_DIR/cacerts-extra}
+CA=$AOSP_WORK/cacerts-extra
 if [ -d "$CA" ]; then
     mkdir -p "$STAGE/system/etc/security/cacerts"
     for f in "$CA"/*.[0-9]; do
@@ -146,7 +144,16 @@ for _p in \
     system/priv-app/DownloadProvider \
     system/priv-app/BackupRestoreConfirmation \
     system/priv-app/CtsShimPrivPrebuilt \
+    system/priv-app/ManagedProvisioning \
+    system/priv-app/SharedStorageBackup \
+    system/priv-app/WallpaperCropper \
     system/app/WallpaperBackup \
+    system/app/LiveWallpapers \
+    system/app/LiveWallpapersPicker \
+    system/app/PrintSpooler \
+    system/app/BasicDreams \
+    system/app/PhotoTable \
+    system/app/BookmarkProvider \
     system/app/HTMLViewer \
     system/app/CtsShimPrebuilt \
     system/app/Bluetooth \
@@ -162,8 +169,14 @@ fi
 
 # Keep system/usr/hyphen-data/ intact if present (<1.5 MB) to avoid Zygote Hyphenator ENOENT noise
 
-# Remove unused audio assets
-rm -rf "$STAGE/system/media/audio"
+# Remove unused audio assets and dead boot-time / VPN / bugreport init scripts
+rm -rf "$STAGE/system/media/audio" \
+    "$STAGE/system/etc/init/bootstat.rc" \
+    "$STAGE/system/etc/init/atrace.rc" \
+    "$STAGE/system/etc/init/dumpstate.rc" \
+    "$STAGE/system/etc/init/uncrypt.rc" \
+    "$STAGE/system/etc/init/racoon.rc" \
+    "$STAGE/system/etc/init/mtpd.rc"
 
 # Trim xbin (keep su / vdsu / busybox)
 if [ -d "$STAGE/system/xbin" ]; then
@@ -187,7 +200,7 @@ if [ ! -f "$STAGE/system/framework/oat/arm/services.odex" ] && [ -f "$STAGE/syst
     _isa_var="cortex-a53"
     [ "$ARCH_VARIANT" = "a9" ] && _isa_var="cortex-a9"
     docker run --rm -u 0 \
-        -v "$AOSP_DIR:/aosp:ro" \
+        -v $AOSP_WORK:/aosp:ro \
         -v "$STAGE:/stage" \
         "${DOCKER_IMAGE:-vdaosp:7.1}" \
         /aosp/out/host/linux-x86/bin/dex2oat \
@@ -214,6 +227,41 @@ if [ ! -f "$STAGE/system/framework/oat/arm/services.odex" ]; then
 fi
 echo "[mk-mini-rootfs] Verified pre-dexpreopted services.jar + oat/arm/services.odex ($(wc -c < "$STAGE/system/framework/oat/arm/services.odex" | tr -d ' ') bytes)"
 
+# Optional: inject verified #57 android.eink.* framework.jar override if FRAMEWORK_JAR is provided
+if [ -n "${FRAMEWORK_JAR:-}" ] && [ -f "$FRAMEWORK_JAR" ]; then
+    cp -f "$FRAMEWORK_JAR" "$STAGE/system/framework/framework.jar"
+    chmod 644 "$STAGE/system/framework/framework.jar"
+    echo "[mk-mini-rootfs] Injected framework.jar override: $FRAMEWORK_JAR ($(wc -c < "$STAGE/system/framework/framework.jar" | tr -d ' ') bytes)"
+fi
+
+# Optional: pre-bake WeRead ART Baseline Profile (primary.prof) for immediate speed-profile AOT on first boot
+_WEREAD_PROF=${WEREAD_PROF:-}
+if [ -z "$_WEREAD_PROF" ]; then
+    for _cand in \
+        "$SCRIPT_DIR/../assets/profiles/com.tencent.weread.eink.prof" \
+        $WORK/weread-primary.prof; do
+        if [ -s "$_cand" ]; then _WEREAD_PROF=$_cand; break; fi
+    done
+fi
+if [ -n "$_WEREAD_PROF" ] && [ -s "$_WEREAD_PROF" ]; then
+    mkdir -p "$STAGE/system/etc/veradroid/profiles/com.tencent.weread.eink"
+    cp -f "$_WEREAD_PROF" "$STAGE/system/etc/veradroid/profiles/com.tencent.weread.eink/primary.prof"
+    chmod 755 "$STAGE/system/etc/veradroid" "$STAGE/system/etc/veradroid/profiles" "$STAGE/system/etc/veradroid/profiles/com.tencent.weread.eink"
+    chmod 644 "$STAGE/system/etc/veradroid/profiles/com.tencent.weread.eink/primary.prof"
+    echo "[mk-mini-rootfs] Pre-baked WeRead ART profile: $_WEREAD_PROF ($(wc -c < "$_WEREAD_PROF" | tr -d ' ') bytes)"
+fi
+
+# Optional: pre-bake SHA256-verified offline WeRead AOT (base.odex + base.art + meta.txt) matching this rootfs's boot.art
+_WEREAD_AOT_DIR=${WEREAD_AOT_DIR:-}
+if [ -n "$_WEREAD_AOT_DIR" ] && [ -s "$_WEREAD_AOT_DIR/base.odex" ] && [ -s "$_WEREAD_AOT_DIR/base.art" ] && [ -s "$_WEREAD_AOT_DIR/meta.txt" ]; then
+    mkdir -p "$STAGE/system/etc/veradroid/aot/com.tencent.weread.eink"
+    cp -f "$_WEREAD_AOT_DIR/base.odex" "$_WEREAD_AOT_DIR/base.art" "$_WEREAD_AOT_DIR/meta.txt" \
+        "$STAGE/system/etc/veradroid/aot/com.tencent.weread.eink/"
+    chmod 755 "$STAGE/system/etc/veradroid" "$STAGE/system/etc/veradroid/aot" "$STAGE/system/etc/veradroid/aot/com.tencent.weread.eink"
+    chmod 644 "$STAGE/system/etc/veradroid/aot/com.tencent.weread.eink/"*
+    echo "[mk-mini-rootfs] Pre-baked WeRead offline AOT from $_WEREAD_AOT_DIR"
+fi
+
 # Trim Zygote preloaded-classes for e-ink reading only
 if [ -f "$STAGE/system/etc/preloaded-classes" ] && [ -f "$SCRIPT_DIR/trim-preloaded-classes.py" ] && command -v python3 >/dev/null 2>&1; then
     python3 "$SCRIPT_DIR/trim-preloaded-classes.py" \
@@ -222,14 +270,70 @@ if [ -f "$STAGE/system/etc/preloaded-classes" ] && [ -f "$SCRIPT_DIR/trim-preloa
     chmod 644 "$STAGE/system/etc/preloaded-classes"
 fi
 
+# Bake slim init overrides into init.kindle.rc when init.kindle.slim.rc is absent (e.g. a7/pw6 product output),
+# because Mini SquashFS is read-only at runtime so host slim_apply() is skipped.
+# Also drop stale VeraHome NotifService from vd_setup since VeraHome is removed on Mini.
+IKRC="$STAGE/init.kindle.rc"
+if [ -f "$IKRC" ]; then
+    sed 's/ settings put secure enabled_notification_listeners com\.veradroid\.home\/com\.veradroid\.home\.NotifService;//g' "$IKRC" > "$IKRC.tmp" \
+        && chmod 644 "$IKRC.tmp" && mv -f "$IKRC.tmp" "$IKRC"
+    if [ ! -f "$STAGE/init.kindle.slim.rc" ] && ! grep -q '^service mediacodec ' "$IKRC"; then
+        cat >> "$IKRC" <<'SLIMRC'
+
+# VeraDroid Mini baked slim overrides (saves ~5.5 MB PSS + 3 media daemons + bootanim)
+service mediacodec /system/bin/mediacodec
+    class main
+    user mediacodec
+    group camera drmrpc mediadrm
+    disabled
+
+service mediadrm /system/bin/mediadrmserver
+    class main
+    user media
+    group mediadrm drmrpc
+    disabled
+
+service mediaextractor /system/bin/mediaextractor
+    class main
+    user mediaex
+    group drmrpc mediadrm
+    disabled
+
+service bootanim /system/bin/true
+    class core
+    user graphics
+    group graphics
+    disabled
+    oneshot
+SLIMRC
+        chmod 644 "$IKRC"
+    fi
+fi
+
 # Patch build.prop for VeraDroid Mini
 BP="$STAGE/system/build.prop"
 if [ -f "$BP" ]; then
+    # Shrink logd ring buffer from 64K/256K to 16K even if already set (ro.* is first-definition-wins)
+    if grep -q '^ro\.logd\.size=' "$BP"; then
+        sed 's/^ro\.logd\.size=.*/ro.logd.size=16K/' "$BP" > "$BP.tmp" \
+            && chmod 644 "$BP.tmp" && mv -f "$BP.tmp" "$BP"
+    fi
     printf '\n# VeraDroid Mini\n' >> "$BP"
     grep -q '^ro\.vd\.mini=' "$BP" || printf 'ro.vd.mini=1\n' >> "$BP"
+    grep -q '^ro\.vd\.slim=' "$BP" || printf 'ro.vd.slim=1\n' >> "$BP"
     grep -q '^ro\.logd\.size=' "$BP" || printf 'ro.logd.size=16K\n' >> "$BP"
     grep -q '^debug\.sf\.nobootanimation=' "$BP" || printf 'debug.sf.nobootanimation=1\n' >> "$BP"
     grep -q '^persist\.sys\.strictmode\.disable=' "$BP" || printf 'persist.sys.strictmode.disable=true\n' >> "$BP"
+    grep -q '^ro\.zygote\.disable_gl_preload=' "$BP" || printf 'ro.zygote.disable_gl_preload=true\n' >> "$BP"
+    for _dk in bluetooth rtt mediaproj serial samplingprof networktime otadexopt atlas; do
+        grep -q "^config\\.disable_${_dk}=" "$BP" || printf 'config.disable_%s=true\n' "$_dk" >> "$BP"
+    done
+    # Limit dex2oat to 1 thread on 256MB/512MB Mini variants (k49/a9) to prevent peak-RAM thrashing/OOM
+    if [ "$ARCH_VARIANT" = "k49" ] || [ "$ARCH_VARIANT" = "a9" ]; then
+        grep -q '^dalvik\.vm\.dex2oat-threads=' "$BP" || printf 'dalvik.vm.dex2oat-threads=1\n' >> "$BP"
+        grep -q '^dalvik\.vm\.image-dex2oat-threads=' "$BP" || printf 'dalvik.vm.image-dex2oat-threads=1\n' >> "$BP"
+    fi
+    chmod 644 "$BP"
 fi
 
 # Pack rootfs tarball with root:root numeric ownership

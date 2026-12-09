@@ -54,6 +54,20 @@ cat "$BOOTSTRAP" >> "$ENTRY_PATH"
 cat >> "$ENTRY_PATH" <<'__FOOTER_EOF__'
 __VERADROID_MINI_BOOTSTRAP_EOF__
 
+# 内嵌的安装器只在打包那天是最新的：用户手里的 zip 可能是几周前下的（2026-12-08 实测线上 zip 里还是 0.2.3 时代的安装器，
+# 之后加的存储预检、binder 预检、机型识别都没生效）。联网时先取线上最新的 bootstrap-mini.sh，取不到（离线）再用内嵌的。
+BS_URL=${MINI_BOOTSTRAP_URL:-https://veradroid.wenjin.jp/static/bootstrap-mini.sh}
+if command -v curl >/dev/null 2>&1; then
+    for _tls in "" "-k"; do
+        if curl -fsSL $_tls --connect-timeout 8 --speed-time 20 --speed-limit 1024 --max-time 60 "$BS_URL" -o "$B.net" 2>/dev/null \
+           && [ -s "$B.net" ] && grep -q '^MINI_BUILD=' "$B.net" && sh -n "$B.net" 2>/dev/null; then
+            mv -f "$B.net" "$B.part"
+            break
+        fi
+        rm -f "$B.net" 2>/dev/null
+    done
+fi
+
 if [ -s "$B.part" ] && sh -n "$B.part" 2>/dev/null; then
     mv -f "$B.part" "$B"
     chmod 755 "$B"

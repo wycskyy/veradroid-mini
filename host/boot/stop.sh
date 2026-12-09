@@ -4,8 +4,9 @@
 # 卸载挂载，最后恢复 Kindle 界面。重复执行没关系。--stale：启动前清上次残留，不恢复 Kindle 界面。
 VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 . "$VD/boot/lib/common.sh"
-for m in settings memory memkeep freeze framework container input network tester; do . "$VD/boot/lib/$m.sh"; done
-# VD_STOP_REASON：调用方说明为什么停（安装器等）。父进程常常已经退出，光看父进程看不出是谁停的（用户诊断 632015）
+for m in settings squashfs memory memkeep freeze framework container input network tester; do . "$VD/boot/lib/$m.sh"; done
+[ -f "$VD/boot/lib/host_trim.sh" ] && . "$VD/boot/lib/host_trim.sh"
+# VD_STOP_REASON：调用方说明为什么停（安装器等）。父进程常常已经退出，光看父进程看不出是谁停的（用户诊断）
 [ "$1" = "--stale" ] || { test_on && tup > $W/test.stop0 2>/dev/null; }
 [ "$1" = "--stale" ] || echo "[$(date +%H:%M:%S)] stop.sh called (parent $PPID: $(tr '\000' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-120))${VD_STOP_REASON:+ reason: $VD_STOP_REASON}" >> $LOG
 STALE=; [ "$1" = "--stale" ] && STALE=1
@@ -73,6 +74,20 @@ if [ -n "$_vmp" ] && kill -0 "$_vmp" 2>/dev/null; then
     kill -9 "$_vmp" 2>/dev/null
 fi
 rm -f $W/vdmemd.pid $W/vdmemd.log
+_vpf=$(cat $W/vdprefetch.pid 2>/dev/null)
+if [ -n "$_vpf" ] && kill -0 "$_vpf" 2>/dev/null; then
+    kill -TERM "$_vpf" 2>/dev/null
+    _vi=0; while kill -0 "$_vpf" 2>/dev/null && [ $_vi -lt 10 ]; do usleep 100000; _vi=$((_vi + 1)); done
+    kill -9 "$_vpf" 2>/dev/null
+fi
+rm -f $W/vdprefetch.pid
+_vdp=$(cat $W/vdd.pid 2>/dev/null)
+if [ -n "$_vdp" ] && kill -0 "$_vdp" 2>/dev/null; then
+    kill -TERM "$_vdp" 2>/dev/null
+    _vi=0; while kill -0 "$_vdp" 2>/dev/null && [ $_vi -lt 10 ]; do usleep 100000; _vi=$((_vi + 1)); done
+    kill -9 "$_vdp" 2>/dev/null
+fi
+rm -f $W/vdd.pid $W/vdd.log $W/vdd.status $X/ctl/vdd.cmd
 [ -d $FZ ] && android_thaw 2>/dev/null          # 冻着的进程收不到 SIGKILL
 type bg_thaw_all >/dev/null 2>&1 && bg_thaw_all 2>/dev/null
 type net_resume >/dev/null 2>&1 && net_resume     # 冻结时停下的 slirp4netns（freeze.sh）：停着收不到 SIGTERM
@@ -140,7 +155,7 @@ rm -rf $W/wa.lock.* 2>/dev/null
 [ -f $W/fwd.ipt ] && iptables -D INPUT -i "$(cut -d: -f2 $W/fwd.ipt)" -p tcp --dport "$(cut -d: -f1 $W/fwd.ipt)" -j ACCEPT 2>/dev/null
 rm -f $W/netheal.pid $W/net.sig $W/net.last $W/net.fail $W/netheal.sig $W/netheal.again $W/resolv.new
 rm -rf $W/netheal.lock $W/unusable.since
-rm -f $W/fwd.id $W/fwd.ipt $W/fwd.port $W/epd.log $W/pid $W/unshare.pid $W/frozen $W/saver_frozen $W/saver_nofreeze $W/slirp.sock $W/slirp.log $W/resolv.conf $W/input.log $W/input.err $W/cmd.tok $W/splash.on $W/weread.profile.aot.done
+rm -f $W/fwd.id $W/fwd.ipt $W/fwd.port $W/epd.log $W/pid $W/unshare.pid $W/frozen $W/saver_frozen $W/saver_nofreeze $W/slirp.sock $W/slirp.log $W/resolv.conf $W/input.log $W/input.err $W/cmd.tok $W/splash.on $W/weread.profile.aot.done $W/turbo.trimmed $W/single_app.started $W/single_app.restarts $W/single_app.restarts.tmp $W/single_app.relaunch.pid $W/single_app.seen $W/panel.am.pid $W/weread.aot.sync.started $W/weread.aot.sync.retry
 rm -rf $W/bgfz.lock $W/memfg.bg $W/memfg.bg.tmp* $W/memfg.frozen $W/memfg.frozen.tmp* $W/memfg.stopped $W/wifi.idle $W/wifi.idleoff $W/exiting $W/exit.ack $W/sleep.cur $W/sleep.ev.* $W/lastinput $W/lasttouch $W/memfg.cur
 
 # legacy（3.0 内核，只有挂载命名空间）：容器进程不会随 init 一起消失，按“根目录和容器 init 相同”逐个杀；
@@ -158,6 +173,10 @@ if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || [ ! -e /proc/self/ns/pid ]; then
     done
     rm -f $W/mode
 fi
+# Unmount per-file RO font bind-mounts under WeRead/Fonts cleanly before unmounting $R/$SYS
+awk '/\/data\/media\/0\/WeRead\/Fonts\// { m=$2; gsub(/\\040/, " ", m); print length(m), m }' /proc/mounts 2>/dev/null | sort -rn | while read -r _ m; do
+    umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+done
 # Unmount all WeRead/app tmpfs telemetry/cache mounts cleanly before unmounting $R/$SYS so umount never hits EBUSY
 awk -v base="$SYS/data/data/com.tencent.weread.eink/" '
     $3 == "tmpfs" && (index($2, base) == 1 || $2 ~ /\/files\/(xlog|tlog|bugly|beacon|mars)$/ || $2 ~ /\/com\.tencent\.weread\.eink\/code_cache$/) {
@@ -165,6 +184,7 @@ awk -v base="$SYS/data/data/com.tencent.weread.eink/" '
     }' /proc/mounts | sort -rn | while read -r _ m; do
     umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
 done
+type sqsh_umount >/dev/null 2>&1 && sqsh_umount
 # 容器里的挂载随命名空间消失；外面只有 $R 自己的只读绑定
 # Drop host-ns binds under $R/$SYS (binder_repair) before storage_umount
 awk -v d="$SYS" 'index($2, d "/") == 1 {print length($2), $2}' /proc/mounts | sort -rn | while read _ m; do
@@ -182,8 +202,11 @@ freezer_cleanup
 kmsg "container mounts released"
 # 多看在前台时换过的显示密度会存进 Android 的设置文件：容器已经没了，趁系统盘还挂着把它抹掉（appprof.sh；下次开机前还会再抹一次）
 [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh" && appprof_density_scrub >> $LOG 2>&1
-[ -n "$STALE" ] && { cpu_gov_tune_restore 2>/dev/null || true; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; sync 2>/dev/null || true; storage_umount; exit 0; }
+[ -n "$STALE" ] && { cpu_gov_tune_restore 2>/dev/null || true; cpu_gov_restore 2>/dev/null || true; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; swapfile_off 2>/dev/null || true; type host_amazon_resume >/dev/null 2>&1 && host_amazon_resume || true; rm -rf $W/kfb; sync 2>/dev/null || true; storage_umount; exit 0; }
 cpu_gov_tune_restore 2>/dev/null || true
+# 冷启动时 cpu_gov_set performance：启动中途失败（找不到触摸屏、input_start 失败）直接调 stop.sh 时 freezer 组还没建，
+# android_thaw 不跑、调速器一直停在 performance（2026-12-07 审计）。cpu_gov_restore 没有 cpu_gov.state 时什么都不做
+cpu_gov_restore 2>/dev/null || true
 readahead_restore 2>/dev/null || true
 loopdio_restore 2>/dev/null || true
 dedup_stop 2>/dev/null || true
@@ -191,6 +214,9 @@ swapfile_off 2>/dev/null || true
 zram_restore
 wifi_ps_restore
 [ -z "$RS" ] && wifi_restore_iface
+# 完整退出后 Wi-Fi 交还 Kindle：用户在面板里关过 Wi-Fi 的标记不能留到下一次（$W 在 /dev/shm，一直留到重启，
+# 之后唤醒不恢复 Wi-Fi、回 Kindle 时也不清 disableInterfaces；2026-12-07 审计）
+[ -z "$RS" ] && rm -f "$W/wifi.useroff"
 if [ -z "$RS" ] && [ -r "$W/fb0.rotate.orig" ]; then
     _fb_orig=$(cat "$W/fb0.rotate.orig" 2>/dev/null | tr -dc '0-9')
     if [ -n "$_fb_orig" ] && [ -w /sys/class/graphics/fb0/rotate ]; then
@@ -199,7 +225,7 @@ if [ -z "$RS" ] && [ -r "$W/fb0.rotate.orig" ]; then
     rm -f "$W/fb0.rotate.orig"
 fi
 rm -f $W/cmdline $W/power.fifo
-if [ -n "$RS" ]; then rm -f $W/restarting; elif [ -z "$SHUT" ]; then framework_start; fi
+if [ -n "$RS" ]; then rm -f $W/restarting; elif [ -z "$SHUT" ]; then type host_amazon_resume >/dev/null 2>&1 && host_amazon_resume || true; framework_start; else type host_amazon_resume >/dev/null 2>&1 && host_amazon_resume || true; fi
 rm -f $W/usb.switched
 [ -n "$SHUT" ] && vdkaf_stop 2>/dev/null      # Kindle 在关机：顶替框架的 vdkaf（KINDLE_UI=stop）不用再留
 rm -rf $W/kfb

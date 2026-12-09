@@ -6,6 +6,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 export PATH
 
 VD=/mnt/base-us/veradroid-mini
+[ -f "$VD/boot/veradroid.sh" ] || VD=/mnt/us/veradroid-mini
 if [ ! -f "$VD/boot/veradroid.sh" ]; then
     if command -v eips >/dev/null 2>&1; then
         eips -c >/dev/null 2>&1 || true
@@ -16,4 +17,10 @@ if [ ! -f "$VD/boot/veradroid.sh" ]; then
 fi
 
 export VD
-exec sh "$VD/boot/veradroid.sh" >/dev/null 2>&1 </dev/null
+if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$VD/boot/veradroid.sh" </dev/null >/dev/null 2>&1 &
+else
+    nohup sh "$VD/boot/veradroid.sh" </dev/null >/dev/null 2>&1 &
+fi
+sleep 1
+exit 0

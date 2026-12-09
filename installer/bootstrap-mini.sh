@@ -20,7 +20,7 @@ SYS=/mnt/base-us/system/veradroid-mini
 SYSTEM_IMG=/mnt/base-us/veradroid-mini-sys.img
 W=/dev/shm/veradroid-mini
 MINI_VER=${MINI_VER:-0.1.0}
-MINI_BUILD=${MINI_BUILD:-0.2.3}
+MINI_BUILD=${MINI_BUILD:-0.4.17}
 MINI_IMG_MB=${MINI_IMG_MB:-auto}
 MINI_BASE_URL=${MINI_BASE_URL:-https://veradroid.wenjin.jp/bundles}
 MINI_MANIFEST_URL=${MINI_MANIFEST_URL:-https://veradroid.wenjin.jp/static/bootstrap-mini.json}
@@ -33,17 +33,30 @@ echo "=== $(date) VeraDroid Mini bootstrap ($MINI_VER) ==="
 
 # Prevent Kindle screensaver from sleeping and hiding install progress (3-6 min)
 STAGE=
+KEEPAWAKE_F="$VD/state/keepawake.orig"
 mini_restore_screensaver() {
-    lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
+    _ka_v=0
+    [ -r "$KEEPAWAKE_F" ] && _ka_v=$(cat "$KEEPAWAKE_F" 2>/dev/null || echo 0)
+    case "$_ka_v" in 0|1) ;; *) _ka_v=0 ;; esac
+    lipc-set-prop -i com.lab126.powerd preventScreenSaver "$_ka_v" 2>/dev/null \
+        || lipc-set-prop com.lab126.powerd preventScreenSaver "$_ka_v" 2>/dev/null || true
+    rm -f "$KEEPAWAKE_F" 2>/dev/null || true
 }
 mini_cleanup() {
+    [ "${_own_lock:-0}" = 1 ] && rm -rf "$INSTALL_LOCK" 2>/dev/null || true
     [ -n "$STAGE" ] && rm -rf "$STAGE" 2>/dev/null || true
     if command -v mini_umount_sys >/dev/null 2>&1; then
         mini_umount_sys 2>/dev/null || true
     fi
     mini_restore_screensaver
 }
-lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
+if [ ! -f "$KEEPAWAKE_F" ]; then
+    _ka_orig=$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null || echo 0)
+    case "$_ka_orig" in 0|1) ;; *) _ka_orig=0 ;; esac
+    printf '%s\n' "$_ka_orig" > "$KEEPAWAKE_F" 2>/dev/null || true
+fi
+lipc-set-prop -i com.lab126.powerd preventScreenSaver 1 2>/dev/null \
+    || lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
 trap mini_cleanup EXIT
 
 # --- Screen helper (fbink preferred, eips ASCII fallback) ---
@@ -57,16 +70,27 @@ for _f in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium
 done
 
 say() {
-    _msg=$1
-    _en=${2:-$1}
-    _px=${3:-26}
-    echo "[install] $_msg"
+    # 变量名不能和调用方重名：sh 没有局部变量，以前这里写 _en，下载进度循环里的 _en（标签）每刷新一次就被整句覆盖，
+    # 屏幕上的英文进度越拼越长（2026-12-08 模拟器：“... 0.0 MB (18 KB/s, 4x, 4s) 77.1 MB (19733 ...”）
+    _say_msg=$1
+    _say_en=${2:-$1}
+    _say_px=${3:-26}
+    echo "[install] $_say_msg"
     if [ -n "$FBINK_BIN" ] && [ -x "$FBINK_BIN" ] && [ -n "$FONT_BIN" ]; then
-        "$FBINK_BIN" -q -c -t regular="$FONT_BIN",px="$_px",top=40,left=30,right=30 "$_msg" >/dev/null 2>&1 && return 0
+        "$FBINK_BIN" -q -c -t regular="$FONT_BIN",px="$_say_px",top=40,left=30,right=30 "$_say_msg" >/dev/null 2>&1 && return 0
     fi
     if command -v eips >/dev/null 2>&1; then
         eips -c >/dev/null 2>&1 || true
-        eips 1 4 "$_en" >/dev/null 2>&1 || true
+        # eips 只画一行、超出屏宽的部分直接丢掉（PW3 上“空间不足”只剩半句，看不到要多少 MB）：按屏宽折行逐行画
+        _say_cols=$(awk -F, '{c=int($1/16)-3; if (c<30) c=30; print c; exit}' /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+        _say_row=4
+        printf '%s\n' "$_say_en" | awk -v w="${_say_cols:-60}" '{
+            n=split($0, a, " "); l="";
+            for (i=1; i<=n; i++) { if (l != "" && length(l)+1+length(a[i]) > w) { print l; l=a[i] } else { l = (l=="" ? a[i] : l " " a[i]) } }
+            if (l != "") print l }' | while IFS= read -r _say_ln; do
+            eips 1 "$_say_row" "$_say_ln" >/dev/null 2>&1 || true
+            _say_row=$((_say_row + 1))
+        done
     fi
 }
 
@@ -76,7 +100,43 @@ die() {
     exit 1
 }
 
-# --- 1. Detect kernel family ---
+# --- 0a. 固件太旧（2026-12-08，模拟器 KT3 5.9.7）：5.10.1.x 及以前的固件带 BusyBox 1.17，shell 没有 command、dd 不认 conv=、
+# grep 不认 -E，安装器建系统盘那步就失败，启动脚本也跑不起来；5.10.2 起是 1.28.3（和 5.12 – 5.16 相同，都验证过）。
+# 这些老内核的 binder 模块其实都有了（boot/kmod），缺的是宿主工具，所以这里直接说清楚、什么都不改。
+# 这一段只用 1.17 也有的写法；老 shell 没有 command，say 画不到屏上，直接调 eips。
+_bb=$(busybox 2>&1 | head -n 1 || true)
+case "$_bb" in
+    *"BusyBox v1."[0-9]" "*|*"BusyBox v1."[0-9]"."*|*"BusyBox v1.1"[0-9]"."*|*"BusyBox v1.2"[0-7]"."*)
+        echo "[install] firmware too old: ${_bb%% (*} (need BusyBox >= 1.28, firmware >= 5.10.2)"
+        eips -c >/dev/null 2>&1 || true
+        eips 1 4 "VeraDroid Mini: Kindle firmware too old." >/dev/null 2>&1 || true
+        eips 1 5 "Please update Kindle to 5.10.2 or newer." >/dev/null 2>&1 || true
+        eips 1 6 "Nothing was changed." >/dev/null 2>&1 || true
+        die "这台 Kindle 的固件太旧（${_bb%% (*}），Mini 需要 5.10.2 或更新的固件。请先更新 Kindle 固件再安装（没有改动你的 Kindle）" \
+            "Kindle firmware too old (${_bb%% (*}); Mini needs firmware 5.10.2 or newer (nothing was changed)" ;;
+esac
+
+# --- 0. 只允许一个安装器在跑 ---
+# 墨水屏上下载/建镜像时画面很久不变，用户常会再点一次书架的「安装」或 KUAL 菜单：两个安装器同时下载、合并、改名同一个
+# .part，后一个在 mv 时失败退出，前一个装到一半的文件也可能被另一个截断（2026-12-08 模拟器 pw5b 复现：
+# “mv: can't rename ...tar.gz.part: No such file or directory”）。用目录锁 + pid，占着锁的进程还活着就提示后退出。
+INSTALL_LOCK="$VD/state/install.lock"
+_own_lock=0
+if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
+    _lk_pid=$(cat "$INSTALL_LOCK/pid" 2>/dev/null || true)
+    if [ -n "$_lk_pid" ] && [ "$_lk_pid" != "$$" ] && kill -0 "$_lk_pid" 2>/dev/null; then
+        echo "[install] another installer is already running (pid $_lk_pid); this one exits without touching anything"
+        say "VeraDroid Mini 正在安装中，请耐心等待（不用再点）..." "VeraDroid Mini is already installing, please wait..."
+        trap - EXIT
+        exit 0
+    fi
+    rm -rf "$INSTALL_LOCK" 2>/dev/null || true
+    mkdir "$INSTALL_LOCK" 2>/dev/null || true
+fi
+echo "$$" > "$INSTALL_LOCK/pid" 2>/dev/null || true
+_own_lock=1
+
+# --- 1. Detect kernel family & exact 21-model ID ---
 KREL=$(uname -r)
 if [ -n "${MINI_FAMILY:-}" ]; then
     FAM=$MINI_FAMILY
@@ -84,22 +144,162 @@ else
     case "$KREL" in
         3.*|4.1.*) FAM=legacy ;;
         4.9.*)     FAM=k49 ;;
-        5.*)       FAM=pw6 ;;
+        5.*|6.*)   FAM=pw6 ;;
         *)         FAM=k49 ;;
     esac
 fi
-echo "[install] kernel=$KREL family=$FAM"
+mini_detect_model() {
+    [ -n "${MINI_MODEL:-}" ] && { echo "$MINI_MODEL"; return 0; }
+    _md=
+    _dt=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
+    _res=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
+    _sn3=$(cut -c4-6 /proc/usid 2>/dev/null || true)
+    [ -n "$_sn3" ] || _sn3=$(idme -g serial 2>/dev/null | cut -c4-6 || true)
+    case "$KREL" in
+        3.*)
+            case "$(cut -c1-3 /proc/board_id 2>/dev/null || true)" in
+                027|02A|02E|02F) _md=pw2 ;;
+                01A|01B|025|026|047|048) _md=kv ;;
+                051|052|053|054|055|056) _md=kt2 ;;
+                091|092|093|094|095|096) _md=kt3 ;;
+                067|068|13G) _md=pw3 ;;
+                078|079|07F) _md=oa1 ;;
+            esac
+            if [ -z "$_md" ]; then
+                _mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+                if grep -q 'Name="fsr_keypad"' /proc/bus/input/devices 2>/dev/null; then _md=kv
+                elif grep -qi 'zforce' /proc/bus/input/devices 2>/dev/null; then
+                    [ "${_mt:-0}" -ge 350000 ] 2>/dev/null && _md=kt3 || _md=kt2
+                else
+                    _ss=$(awk -F'[:x p]' '/^U:/ { w=$2; h=$3; if (w+0 > 0) { print (w < h ? w : h); exit } }' /sys/class/graphics/fb0/modes 2>/dev/null || true)
+                    case "$_ss" in
+                        600) [ "${_mt:-0}" -ge 350000 ] 2>/dev/null && _md=kt3 || _md=kt2 ;;
+                        758) _md=pw2 ;;
+                        1072) _md=pw3 ;;
+                    esac
+                fi
+            fi ;;
+        4.1.*)
+            case "$_dt" in
+                *imx7d-zelda*) [ -e /proc/self/ns/pid ] && _md=ko3 || _md=oa2 ;;
+                *imx6sll*)
+                    _ss=$(awk -F'[:x p]' '/^U:/ { w=$2; h=$3; if (w+0 > 0) { print (w < h ? w : h); exit } }' /sys/class/graphics/fb0/modes 2>/dev/null || true)
+                    [ "$_ss" = 600 ] && _md=kt4 || _md=pw4 ;;
+            esac
+            if [ -z "$_md" ]; then
+                _sn6=$(cut -c1-6 /proc/usid 2>/dev/null || true)
+                [ -n "$_sn6" ] || _sn6=$(idme -g serial 2>/dev/null | cut -c1-6 || true)
+                case "$_sn6" in
+                    G000P1|G000S1|G000SA|G000S2) _md=oa2 ;;
+                    G000PP) _md=pw4 ;;
+                    G000WL|G000WM|G000WN|G000WP|G000WQ|G0011L) _md=ko3 ;;   # Oasis 3（同完整版 tester.sh 的 11L / 0WL-0WQ）
+                esac
+            fi ;;
+        *)
+            case "$_dt" in
+                *sangria*) _md=pw6 ;;
+                *seabreeze*) _md=cs ;;
+                *pw7*) _md=pw7 ;;
+                *po8*|*prosecco*|*platpo8*|*kt7*|*kc2026*|*basic6*) _md=kt7 ;;
+                *paloma*|*pa6*) _md=ks3 ;;
+                *calvados*|*cs8*) _md=ksc ;;
+                *malbec*) _md=pw5 ;;
+                *rossini*) _md=kt6 ;;
+                *cava*) _md=kt5 ;;
+                *barolo*) _md=ks ;;
+                *pisco*) _md=ks2 ;;
+            esac
+            case "$_sn3" in
+                6HQ|6HR|6HN|6HP|5W6|5W5|56T|56S|56U|56V) _md=kt7 ;;
+                33W|33X) _md=pw6 ;;
+                5R0|5R1|5R2|5R3|5R4|5R5|65N|65P|65Q) _md=pw7 ;;
+                4PG|4PE|4PL|4F8|4FA|454) _md=ks3 ;;
+                4VX|4PF|4PH|4F9|4FB|46P) _md=ksc ;;
+            esac
+            if [ -z "$_md" ]; then
+                case "$_dt" in
+                    *mt8110*)
+                        case "${_res%%,*}" in
+                            1236|1248) _md=pw5 ;;
+                            1860|1872|2480)
+                                case "$_sn3" in
+                                    27J|2BL|263|227|2BM|23L|23M|270) _md=ks ;;
+                                    3V0|3V1|3X5|3UV|3X4|3X3|41E|410|3XE) _md=ks2 ;;
+                                    *) [ "${_res%%,*}" = 1872 ] && _md=ks2 || _md=ks ;;
+                                esac ;;
+                            1072) case "$(stat -f -c %T /mnt/base-us 2>/dev/null || true)" in
+                                      vfat|msdos) _md=kt5 ;;
+                                      *) _md=kt6 ;;
+                                  esac ;;
+                        esac ;;
+                esac
+            fi
+            if [ -z "$_md" ] && [ "${_res%%,*}" = 1272 ]; then
+                if [ "$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null || true)" = 32 ] || grep -q '^cfa ' /proc/modules 2>/dev/null; then _md=cs; fi
+            fi
+            if [ -z "$_md" ]; then
+                case "$KREL" in
+                    5.*|6.*)
+                        case "$_res" in
+                            1272,*) _md=pw6 ;;
+                            1072,*|1088,*) _md=kt7 ;;
+                            *) _md=pw7 ;;
+                        esac ;;
+                esac
+            fi ;;
+    esac
+    echo "${_md:-$FAM}"
+}
+MODEL=$(mini_detect_model)
+echo "[install] kernel=$KREL family=$FAM model=$MODEL"
+# --- 1a. binder 预检（2026-12-08 用户反馈 #77：KT3 固件 5.16.2.1.1 的内核是 3.10.53，没有 binder，包里也没有这个内核的模块；
+# 以前照样装完 1.28 GB，每次开机 2 分钟后退回 Kindle）。legacy 包只带 3.0.35 / 3.10.53 / 4.1.15 的 binder.ko：别的内核又没自带 binder 就别装了。
+# 3.10.53（KT3）的模块 0.4.45 起放在 boot/kmod/（随 OTA 下发）；具体是不是这台机器的内核版本由下面 2b 按 uname -v 再查一遍。
+if [ "$FAM" = legacy ] && [ "${MINI_SKIP_KCHECK:-0}" != 1 ] \
+   && ! grep -qw vndbinder /proc/misc 2>/dev/null && ! grep -qw binder /proc/filesystems 2>/dev/null; then
+    case "$KREL" in
+        3.0.35*|3.10.53*|4.1.15*) ;;
+        *) die "这台 Kindle 的内核（$KREL）还没有 Mini 需要的 binder 模块，装上也进不了系统。已记录，适配好后官网会公告，现在不用再试（没有改动你的 Kindle）" \
+               "Kernel $KREL has no binder and no prebuilt module yet; Mini cannot run here (nothing was changed)" ;;
+    esac
+fi
+mkdir -p "$VD/state" 2>/dev/null || true
+printf '%s\n' "$MODEL" > "$VD/state/model" 2>/dev/null || true
+# --- 1b. Pre-check storage & RAM (KPW2 2GB/256MB guard, feedback #47) ---
+_pre_ram_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+_pre_free_mb=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}' || echo 0)
+echo "[install] MemTotal=${_pre_ram_kb}kB /mnt/base-us free=${_pre_free_mb}MB"
+# 门槛要和第 5 步建镜像时的检查一致（镜像 1280 MB + 350 = 1630 MB），没有本地离线包时再加上要下载的安装包（约 160 MB）。
+# 以前这里只要 1500 MB：剩 1500–1800 MB 的用户先下完 150 多 MB 的包，到第 5 步才报“需要 1630 MB”，下好的包还占着空间
+# （2026-12-08 模拟器实测 pw3 / pw5）。
+_pre_need_mb=1630
+_pre_local=0
+for _pb in "$SCRIPT_DIR"/veradroid-mini-*.tar.gz /mnt/us/documents/veradroid-mini-*.tar.gz /mnt/us/veradroid-mini-*.tar.gz "$VD/tmp"/veradroid-mini-*.tar.gz; do
+    [ -s "$_pb" ] && { _pre_local=1; break; }
+done
+[ "$_pre_local" = 1 ] || _pre_need_mb=$((_pre_need_mb + 170))
+if [ ! -f "$SYSTEM_IMG" ] && [ "${_pre_free_mb:-0}" -gt 0 ] 2>/dev/null && [ "${_pre_free_mb:-0}" -lt "$_pre_need_mb" ] 2>/dev/null; then
+    die "可用存储不足（剩余 ${_pre_free_mb} MB，首次安装需至少 ${_pre_need_mb} MB；请先删掉一些书籍或旧安装包后重试）" "Low storage (${_pre_free_mb}MB free, need >=${_pre_need_mb}MB for fresh install)"
+fi
+if [ "${_pre_ram_kb:-0}" -gt 0 ] 2>/dev/null && [ "${_pre_ram_kb:-0}" -lt 350000 ] 2>/dev/null; then
+    echo "[install] 256MB RAM device detected (${_pre_ram_kb}kB): enabling 256MB swapfile + low-RAM guardrails"
+    say "检测到 256MB 内存机型（如 KPW2）：将自动启用 256MB 交换空间与低内存保护，首次启动约需 3–5 分钟..." "256MB RAM detected: enabling 256MB swapfile + low-RAM guardrails..."
+    sleep 4
+fi
 say "正在准备安装 VeraDroid Mini ($FAM)..." "Preparing VeraDroid Mini ($FAM)..."
 
-# --- 2. Locate offline bundle (pick newest across root & documents) or download online ---
+# --- 2. Locate offline bundle (ALWAYS prioritize user-placed offline bundle over any partial online download) ---
 BUNDLE=${MINI_BUNDLE:-}
 DOWNLOADED=0
+_OFFLINE_DIRS="$SCRIPT_DIR /mnt/us /mnt/base-us /mnt/us/documents /mnt/base-us/documents /mnt/us/veradroid-mini /mnt/base-us/veradroid-mini /mnt/us/downloads /mnt/base-us/downloads $VD/update"
 if [ -z "$BUNDLE" ]; then
-    # Pick the newest matching family bundle across all candidate directories (avoids stale copy in documents/ shadowing fresh copy in root)
-    for _dir in "$SCRIPT_DIR" /mnt/us /mnt/base-us /mnt/us/documents /mnt/base-us/documents "$VD/update"; do
+    # Pick the newest valid (>=10 MB) matching family bundle across all candidate directories
+    for _dir in $_OFFLINE_DIRS; do
         [ -d "$_dir" ] || continue
         for _cand in "$_dir"/veradroid-mini-"$FAM"-*.tar.gz; do
             [ -f "$_cand" ] || continue
+            _csz=$(wc -c < "$_cand" 2>/dev/null || echo 0)
+            [ "${_csz:-0}" -ge 10485760 ] 2>/dev/null || continue
             if [ -z "$BUNDLE" ] || [ "$_cand" -nt "$BUNDLE" ]; then
                 BUNDLE=$_cand
             fi
@@ -107,10 +307,12 @@ if [ -z "$BUNDLE" ]; then
     done
 fi
 if [ -z "$BUNDLE" ]; then
-    for _dir in "$SCRIPT_DIR" /mnt/us /mnt/base-us /mnt/us/documents /mnt/base-us/documents "$VD/update"; do
+    for _dir in $_OFFLINE_DIRS; do
         [ -d "$_dir" ] || continue
         for _cand in "$_dir"/veradroid-mini-*.tar.gz; do
             [ -f "$_cand" ] || continue
+            _csz=$(wc -c < "$_cand" 2>/dev/null || echo 0)
+            [ "${_csz:-0}" -ge 10485760 ] 2>/dev/null || continue
             if [ -z "$BUNDLE" ] || [ "$_cand" -nt "$BUNDLE" ]; then
                 BUNDLE=$_cand
             fi
@@ -118,58 +320,66 @@ if [ -z "$BUNDLE" ]; then
     done
 fi
 
-# Helper: compare dotted numeric versions (returns 0 if $1 < $2)
-ver_lt() {
-    _a=$(printf '%s' "${1:-0}" | tr -cd '0-9.')
-    _b=$(printf '%s' "${2:-0}" | tr -cd '0-9.')
-    [ "$_a" = "$_b" ] && return 1
-    _a1=$(printf '%s' "$_a" | cut -d. -f1); _a2=$(printf '%s' "$_a" | cut -d. -f2); _a3=$(printf '%s' "$_a" | cut -d. -f3)
-    _b1=$(printf '%s' "$_b" | cut -d. -f1); _b2=$(printf '%s' "$_b" | cut -d. -f2); _b3=$(printf '%s' "$_b" | cut -d. -f3)
-    _a1=${_a1:-0}; _a2=${_a2:-0}; _a3=${_a3:-0}
-    _b1=${_b1:-0}; _b2=${_b2:-0}; _b3=${_b3:-0}
-    [ "$_a1" -ne "$_b1" ] && { [ "$_a1" -lt "$_b1" ]; return $?; }
-    [ "$_a2" -ne "$_b2" ] && { [ "$_a2" -lt "$_b2" ]; return $?; }
-    [ "$_a3" -lt "$_b3" ]
-}
-
-# Only warn/skip ancient pre-Turbo (< 0.2.0) leftover offline bundles; ALWAYS honor user's 0.2.x offline bundles immediately!
+# Always honor any user-placed offline bundle immediately (never discard it for an online download,
+# and clean up any leftover .part from a previously aborted online install).
 OFFLINE_FALLBACK=""
-if [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] && [ "${MINI_FORCE_OFFLINE:-0}" != "1" ]; then
-    _off_build=$(tar -xOzf "$BUNDLE" 'veradroid-mini/build' 2>/dev/null | tr -d '\r\n' || true)
-    [ -z "$_off_build" ] && _off_build=$(tar -xOzf "$BUNDLE" './build' 2>/dev/null | tr -d '\r\n' || true)
-    [ -z "$_off_build" ] && _off_build="0.1.0"
-    if ver_lt "$_off_build" "0.2.0"; then
-        echo "[install] ancient pre-Turbo offline bundle detected: $BUNDLE (build=$_off_build < 0.2.0); trying online first"
-        say "检测到很老的 0.1.x 离线包 ($_off_build)，优先在线拉取最新版（断网将自动使用本地包）..." \
-            "Ancient offline bundle ($_off_build); trying online first..."
-        OFFLINE_FALLBACK="$BUNDLE"
-        BUNDLE=""
-    else
-        echo "[install] honoring user offline bundle: $BUNDLE (build=$_off_build)"
-    fi
+if [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ]; then
+    echo "[install] prioritizing local offline bundle: $BUNDLE"
+    rm -f "$VD/tmp"/veradroid-mini-*.part "$VD/tmp"/veradroid-mini-*.tar.gz 2>/dev/null || true
 fi
 
-# Helper: resilient curl download with automatic resume across TCP resets (rc=56/18/28/52) & TLS -k fallback
-mini_curl_dl() {
+# Direct China mirror probe (dl.wenjin.jp bypasses China->Cloudflare throttling; falls back cleanly to primary URL)
+MINI_MIRROR=${MINI_MIRROR:-https://dl.wenjin.jp}
+VD_SEGS=${VD_SEGS:-4}
+mini_pick_url() {
+    _pu=$1
+    [ -n "${MINI_MIRROR:-}" ] || { echo "$_pu"; return 0; }
+    case "$_pu" in
+        https://veradroid.wenjin.jp/*) _pm="${MINI_MIRROR%/}/${_pu#https://veradroid.wenjin.jp/}" ;;
+        *) echo "$_pu"; return 0 ;;
+    esac
+    _pm_res=$(curl -4 -s -o /dev/null -r 0-262143 --connect-timeout 5 --max-time 8 -w '%{http_code} %{speed_download}' "$_pm" 2>/dev/null || true)
+    _pm_code=${_pm_res%% *}; _pm_spd=${_pm_res#* }; _pm_spd=${_pm_spd%%.*}
+    case "$_pm_spd" in ''|*[!0-9]*) _pm_spd=0 ;; esac
+    if [ "$_pm_code" = 206 ] && [ "$_pm_spd" -ge 51200 ] 2>/dev/null; then
+        echo "[install] direct mirror fast (${_pm_spd} B/s): $_pm" >&2
+        echo "$_pm"
+        return 0
+    fi
+    echo "$_pu"
+}
+
+# Helper: single-stream resilient curl download with automatic resume across TCP resets (rc=56/18/28/52),
+# stall detection (--speed-time/--speed-limit), TLS -k fallback, and old-curl --http1.1 fallback.
+# Args: url dst label_zh label_en [max_tries=6] [speed_limit=4096] [speed_time=15] [max_time=300]
+mini_curl_dl_single() {
     _u=$1; _dst=$2; _label=$3; _en=$4
-    _ok=0; _rc=0; _tls=""
+    _max_att=${5:-6}; _spd_lim=${6:-4096}; _spd_t=${7:-15}; _max_t=${8:-300}
+    _ok=0; _rc=0; _tls=""; _h1="--http1.1"
     _att=0
-    while [ "$_att" -lt 6 ]; do
+    while [ "$_att" -lt "$_max_att" ]; do
         _att=$((_att + 1))
         (
             _el=0
+            _prev_sz=0
+            [ -f "$_dst" ] && _prev_sz=$(wc -c < "$_dst" 2>/dev/null || echo 0)
             while :; do
                 sleep 4
                 _el=$((_el + 4))
                 _sz=0
                 [ -f "$_dst" ] && _sz=$(wc -c < "$_dst" 2>/dev/null || echo 0)
-                _mb=$(( _sz / 1048576 ))
-                say "${_label} 已下载 ${_mb} MB（第 ${_att}/6 次尝试，${_el}s）" \
-                    "${_en} ${_mb} MB (try ${_att}/6, ${_el}s)"
+                _dlt=$(( _sz - _prev_sz ))
+                [ "$_dlt" -lt 0 ] && _dlt=0
+                _kbps=$(( _dlt / 4096 ))
+                _prev_sz=$_sz
+                _mb_i=$(( _sz / 1048576 ))
+                _mb_d=$(( (_sz % 1048576) * 10 / 1048576 ))
+                say "${_label} 已下载 ${_mb_i}.${_mb_d} MB（${_kbps} KB/s，第 ${_att}/${_max_att} 次，${_el}s）" \
+                    "${_en} ${_mb_i}.${_mb_d} MB (${_kbps} KB/s, try ${_att}/${_max_att}, ${_el}s)"
             done
         ) >/dev/null 2>&1 &
         _pp=$!
-        if curl -fSL $_tls -C - --speed-time 25 --speed-limit 2048 --connect-timeout 20 --max-time 300 "$_u" -o "$_dst"; then
+        if curl -4 $_h1 -fSL $_tls -C - --speed-time "$_spd_t" --speed-limit "$_spd_lim" --connect-timeout 15 --max-time "$_max_t" "$_u" -o "$_dst"; then
             _ok=1; _rc=0
         else
             _rc=$?
@@ -177,15 +387,109 @@ mini_curl_dl() {
         kill "$_pp" 2>/dev/null || true
         wait "$_pp" 2>/dev/null || true
         [ "$_ok" = 1 ] && return 0
-        echo "[install] curl attempt $_att failed (rc=$_rc, tls='${_tls:-strict}')"
+        echo "[install] curl attempt $_att/$_max_att failed (rc=$_rc, tls='${_tls:-strict}', h1='${_h1:-default}')"
         case "$_rc" in
-            35|60|77) [ -z "$_tls" ] && { _tls="-k"; continue; } ;;
-            18|28|52|56) sleep 2; continue ;;
-            33) rm -f "$_dst" 2>/dev/null || true; sleep 1; continue ;; # HTTP range mismatch: restart clean
+            2) [ -n "$_h1" ] && { _h1=""; continue; } ;; # old Kindle curl without --http1.1
+            35|51|58|60|77) [ -z "$_tls" ] && { _tls="-k"; continue; } ;;
+            7|18|28|52|55|56) sleep 2; continue ;;
+            33) rm -f "$_dst" 2>/dev/null || true; sleep 1; continue ;; # HTTP 416 range mismatch: restart clean
+            22) [ -s "$_dst" ] && { rm -f "$_dst" 2>/dev/null || true; sleep 1; continue; } ;; # HTTP 416 under -f
         esac
         break
     done
     return "${_rc:-1}"
+}
+
+# Helper: mirror-first + 4-segment Range download (matching Mainline bootstrap.sh VD_SEGS=4) with automatic single-stream fallback.
+# Args: url dst label_zh label_en [max_tries=6] [speed_limit=4096] [speed_time=15] [max_time=300]
+mini_curl_dl() {
+    _mu=$(mini_pick_url "$1")
+    _dst=$2; _label=$3; _en=$4
+    _max_att=${5:-6}; _spd_lim=${6:-4096}; _spd_t=${7:-15}; _max_t=${8:-300}
+    _segs=${VD_SEGS:-4}
+    case "$_segs" in ''|*[!0-9]*) _segs=1 ;; esac
+    [ "$_segs" -gt 6 ] && _segs=6
+    # Use multi-segment Range download for files >= 8 MB when Accept-Ranges: bytes is advertised
+    if [ "$_segs" -gt 1 ] && [ ! -s "$_dst" ]; then
+        _hdr=$(curl -4 -sI -L --connect-timeout 8 --max-time 12 "$_mu" 2>/dev/null || curl -4 -sI -L -k --connect-timeout 8 --max-time 12 "$_mu" 2>/dev/null || true)
+        _cl=$(printf '%s\n' "$_hdr" | awk 'tolower($1)=="content-length:"{gsub(/\r/,"",$2); c=$2} END{print c}')
+        _ar=$(printf '%s\n' "$_hdr" | awk 'tolower($1)=="accept-ranges:"{gsub(/\r/,"",$2); a=tolower($2)} END{print a}')
+        case "$_cl" in ''|*[!0-9]*) _cl=0 ;; esac
+        if [ "$_cl" -ge 8388608 ] && [ "$_ar" = "bytes" ]; then
+            _sdir="${_dst}.seg"
+            mkdir -p "$_sdir" 2>/dev/null || true
+            _chunk=$(( (_cl + _segs - 1) / _segs ))
+            _pids=""
+            _si=0
+            while [ "$_si" -lt "$_segs" ]; do
+                _s0=$(( _si * _chunk ))
+                _s1=$(( _s0 + _chunk - 1 ))
+                [ "$_s1" -ge "$_cl" ] && _s1=$(( _cl - 1 ))
+                _sf="$_sdir/$_si"
+                (
+                    _stry=0; _stls=""; _sh1="--http1.1"; _sok=0
+                    while [ "$_stry" -lt "$_max_att" ]; do
+                        _stry=$((_stry + 1))
+                        _have=0; [ -f "$_sf" ] && _have=$(wc -c < "$_sf" 2>/dev/null || echo 0)
+                        _need=$(( _s1 - _s0 + 1 ))
+                        [ "$_have" -ge "$_need" ] && { _sok=1; break; }
+                        _rs=$(( _s0 + _have ))
+                        if curl -4 $_sh1 -fSL $_stls -r "${_rs}-${_s1}" --speed-time "$_spd_t" --speed-limit $(( _spd_lim / _segs + 512 )) --connect-timeout 15 --max-time "$_max_t" "$_mu" >> "$_sf" 2>/dev/null; then
+                            _have=$(wc -c < "$_sf" 2>/dev/null || echo 0)
+                            [ "$_have" -ge "$_need" ] && { _sok=1; break; }
+                        else
+                            _src=$?
+                            case "$_src" in
+                                2) [ -n "$_sh1" ] && { _sh1=""; continue; } ;;
+                                35|51|58|60|77) [ -z "$_stls" ] && { _stls="-k"; continue; } ;;
+                            esac
+                        fi
+                        sleep 2
+                    done
+                    [ "$_sok" = 1 ]
+                ) &
+                _pids="$_pids $!"
+                _si=$((_si + 1))
+            done
+            (
+                _el=0; _prev=0
+                while :; do
+                    sleep 4; _el=$((_el + 4))
+                    _tot=0
+                    for _f in "$_sdir"/*; do
+                        [ -f "$_f" ] && _tot=$(( _tot + $(wc -c < "$_f" 2>/dev/null || echo 0) ))
+                    done
+                    _dlt=$(( _tot - _prev )); [ "$_dlt" -lt 0 ] && _dlt=0
+                    _kbps=$(( _dlt / 4096 )); _prev=$_tot
+                    _mb_i=$(( _tot / 1048576 )); _mb_d=$(( (_tot % 1048576) * 10 / 1048576 ))
+                    say "${_label} 已下载 ${_mb_i}.${_mb_d} MB（${_kbps} KB/s，${_segs}线程，${_el}s）" \
+                        "${_en} ${_mb_i}.${_mb_d} MB (${_kbps} KB/s, ${_segs}x, ${_el}s)"
+                done
+            ) >/dev/null 2>&1 &
+            _pp=$!
+            _seg_ok=1
+            for _p in $_pids; do wait "$_p" || _seg_ok=0; done
+            kill "$_pp" 2>/dev/null || true
+            wait "$_pp" 2>/dev/null || true
+            if [ "$_seg_ok" = 1 ]; then
+                : > "$_dst"
+                _si=0
+                while [ "$_si" -lt "$_segs" ]; do
+                    cat "$_sdir/$_si" >> "$_dst" && rm -f "$_sdir/$_si"
+                    _si=$((_si + 1))
+                done
+                rmdir "$_sdir" 2>/dev/null || rm -rf "$_sdir" 2>/dev/null || true
+                _fsz=$(wc -c < "$_dst" 2>/dev/null || echo 0)
+                if [ "$_fsz" = "$_cl" ]; then
+                    return 0
+                fi
+                rm -f "$_dst" 2>/dev/null || true
+            fi
+            rm -rf "$_sdir" 2>/dev/null || true
+            echo "[install] segmented download incomplete; falling back to single-stream"
+        fi
+    fi
+    mini_curl_dl_single "$_mu" "$_dst" "$_label" "$_en" "$_max_att" "$_spd_lim" "$_spd_t" "$_max_t"
 }
 
 if [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ]; then
@@ -197,8 +501,8 @@ else
     _exp_sha=""
     _mj="$VD/tmp/bm-fam.json"
     rm -f "$_mj"
-    if curl -fsSL --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mj" 2>/dev/null \
-       || curl -fsSL -k --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mj" 2>/dev/null; then
+    if curl -4 --http1.1 -fsSL --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mj" 2>/dev/null \
+       || curl -4 --http1.1 -fsSL -k --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mj" 2>/dev/null; then
         _fam_blk=$(sed -n "/\"$FAM\"/,/}/p" "$_mj" 2>/dev/null || true)
         _fu=$(printf '%s\n' "$_fam_blk" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
         _fs=$(printf '%s\n' "$_fam_blk" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
@@ -256,19 +560,25 @@ if ! gzip -t "$BUNDLE" >/dev/null 2>&1; then
     die "安装包损坏 (gzip 校验失败)，请重新下载完整离线包或再点一次安装" "Corrupt bundle (gzip check failed)"
 fi
 
-# --- 2b. Pre-install kernel compatibility guard (4.1.15-lab126 needs exact uname-v binder.ko) ---
+# --- 2b. Pre-install kernel compatibility guard (3.0 / 4.1 / 4.9 need binder.ko if kernel lacks built-in binder) ---
 case "$KREL" in
-    4.1.*)
-        if [ ! -e /dev/vndbinder ] \
+    3.*|4.1.*|4.9.*)
+        if [ ! -e /dev/binder ] && [ ! -e /dev/vndbinder ] \
             && ! grep -qw vndbinder /proc/misc 2>/dev/null \
+            && ! grep -qw binder /proc/misc 2>/dev/null \
             && ! grep -qw binder /proc/filesystems 2>/dev/null; then
             _kv=$(uname -v)
             _pv=$(cat /etc/prettyversion.txt 2>/dev/null | tr '\r\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)
-            echo "[install] checking 4.1 kmod compatibility: uname-r=$KREL uname-v=$_kv pretty=${_pv:-unknown}"
+            echo "[install] checking $KREL kmod compatibility: uname-r=$KREL uname-v=$_kv pretty=${_pv:-unknown}"
             _kmod_list=$(tar -tzf "$BUNDLE" 2>/dev/null || true)
-            _uv_entries=$(printf '%s\n' "$_kmod_list" | grep "kmod/${KREL}/.*/uname-v\$" || true)
             _kmod_ok=0
-            if [ -n "$_uv_entries" ]; then
+            # Flat layout (3.0.35 / generic): kmod/<KREL>/binder.ko
+            if printf '%s\n' "$_kmod_list" | grep -q "kmod/${KREL}/binder\.ko\$"; then
+                _kmod_ok=1
+                echo "[install] matched flat binder.ko for $KREL"
+            fi
+            _uv_entries=$(printf '%s\n' "$_kmod_list" | grep "kmod/${KREL}/.*/uname-v\$" || true)
+            if [ "$_kmod_ok" != 1 ] && [ -n "$_uv_entries" ]; then
                 _kchk="$VD/tmp/kchk.$$"
                 rm -rf "$_kchk"
                 mkdir -p "$_kchk"
@@ -317,13 +627,13 @@ fi
 swapoff "$SYS/vdswap.img" 2>/dev/null || true
 
 # --- 4. Loop mount helpers (3.0 ext3 user_xattr vs 4.1+/4.9+/5.x ext4) ---
-LOOPOPT_TURBO=rw,noatime,nodiratime,barrier=0,commit=60
+LOOPOPT_TURBO=rw,noatime,nodiratime,commit=60
 LOOPOPT=rw,noatime,nodiratime
 LOOPOPT_BASE=rw,noatime
 case "$KREL" in
     3.*)
         FS_TYPE=ext3
-        LOOPOPT_TURBO=rw,noatime,nodiratime,barrier=0,commit=60,user_xattr
+        LOOPOPT_TURBO=rw,noatime,nodiratime,commit=60,user_xattr
         LOOPOPT=rw,noatime,nodiratime,user_xattr
         LOOPOPT_BASE=rw,noatime,user_xattr
         ;;
@@ -331,6 +641,9 @@ case "$KREL" in
         FS_TYPE=ext4
         ;;
 esac
+# 2026-12-08 站长决定：老机型（3.x / 4.1 内核，loop-on-vfat + 老 eMMC）恢复 barrier=0。12-07 去掉后老机型普遍反馈“更新后卡出翔”
+# （KPW3 / KO3 / KPW2，巡检 #9）：写屏障让每次 fsync 都强制刷盘。代价：长按电源键强制重启时有小概率写坏数据。新机型（4.9+）保持写屏障。
+case "$(uname -r)" in 3.*|4.1.*) LOOPOPT_TURBO="$LOOPOPT_TURBO,barrier=0" ;; esac
 
 mini_img_loops() {
     for _b in /sys/block/loop*/loop/backing_file; do
@@ -484,6 +797,8 @@ fi
 
 mini_umount_sys
 mini_mount_sys || die "无法挂载系统镜像 $SYSTEM_IMG" "Failed to mount $SYSTEM_IMG"
+printf '%s\n' "$MODEL" > "$SYS/model" 2>/dev/null || true
+chmod 644 "$SYS/model" 2>/dev/null || true
 
 # --- 6. Extract host files into /mnt/base-us/veradroid-mini/ ---
 say "正在安装 VeraDroid Mini 宿主组件..." "Installing VeraDroid Mini host files..."
@@ -504,8 +819,8 @@ if [ -f "$VD/boot/mini-config.conf" ]; then
     cp "$VD/boot/mini-config.conf" "$SAVED_CONF"
 fi
 
-# Extract everything except the large rootfs tarball (streamed separately into $SYS)
-$_nice tar -xzf "$BUNDLE" -C "$STAGE" --exclude='*veradroid-mini-rootfs.tar.gz' \
+# Extract everything except the large rootfs tarball / SquashFS image (streamed separately into $SYS)
+$_nice tar -xzf "$BUNDLE" -C "$STAGE" --exclude='*veradroid-mini-rootfs.tar.gz' --exclude='*system.sqsh' \
     || die "解压宿主组件失败" "Failed to extract host files"
 
 SRC="$STAGE"
@@ -549,7 +864,11 @@ ZRAM_MB=auto
 KINDLE_UI=auto
 RETURN_MODE=freeze
 SINGLE_APP_AUDIO=1
-SINGLE_APP_AUTOWIFI=0
+SINGLE_APP_AUTOWIFI=1
+KFB_SMOOTH=1
+BOOST_MS=180
+IDLE_FREEZE=0
+IDLE_WAKE=120
 SLIM=1
 BOOT_BLOCK=1
 HIDE_SU=1
@@ -572,23 +891,39 @@ if [ -d /mnt/us ] && ! [ /mnt/us/veradroid-mini/screensaver -ef "$VD/screensaver
     [ -f /mnt/us/veradroid-mini/screensaver/README.txt ] || cp -f "$VD/screensaver/README.txt" /mnt/us/veradroid-mini/screensaver/README.txt 2>/dev/null || true
 fi
 
-# --- 7. Stream rootfs directly into $SYS/rootfs (preserving $SYS/data in update mode) ---
-say "正在解压 Micro-AOSP 系统镜像（约 1-2 分钟）..." "Extracting Micro-AOSP rootfs (1-2 min)..."
+# --- 7. Stream rootfs (+ optional gzip SquashFS system.sqsh) directly into $SYS ---
+SQSH_ENTRY=$(tar -tzf "$BUNDLE" | grep 'system\.sqsh$' | head -n 1 || true)
 ROOTFS_ENTRY=$(tar -tzf "$BUNDLE" | grep 'veradroid-mini-rootfs\.tar\.gz$' | head -n 1 || true)
 [ -n "$ROOTFS_ENTRY" ] || die "安装包缺少 veradroid-mini-rootfs.tar.gz" "Bundle missing veradroid-mini-rootfs.tar.gz"
+if [ -n "$SQSH_ENTRY" ] && ! grep -qw squashfs /proc/filesystems 2>/dev/null; then
+    die "当前内核不支持 SquashFS，请改用 ext4 离线包" "Kernel lacks SquashFS support"
+fi
 
 # Free transient caches/swapfile if needed so in-place update never hits ENOSPC (never touches $SYS/data user files)
-rm -rf "$SYS/rootfs.old" "$SYS/data/dalvik-cache"/* 2>/dev/null || true
+rm -rf "$SYS/rootfs.old" "$SYS/system.sqsh.new" "$SYS/data/dalvik-cache"/* 2>/dev/null || true
 _sys_free_kb=$(df -k "$SYS" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
 if [ "${_sys_free_kb:-0}" -lt 358400 ] && [ -f "$SYS/vdswap.img" ]; then
     echo "[install] freeing transient $SYS/vdswap.img before rootfs update (free=${_sys_free_kb}KB)"
     rm -f "$SYS/vdswap.img" 2>/dev/null || true
 fi
 
+if [ -n "$SQSH_ENTRY" ]; then
+    say "正在写入 SquashFS 只读系统镜像（约 30 秒）..." "Writing SquashFS system.sqsh (~30s)..."
+    $_nice tar -xOzf "$BUNDLE" "$SQSH_ENTRY" > "$SYS/system.sqsh.new" \
+        || die "写入 system.sqsh 失败" "Failed to extract system.sqsh"
+    chmod 644 "$SYS/system.sqsh.new" 2>/dev/null || true
+    mv -f "$SYS/system.sqsh.new" "$SYS/system.sqsh"
+    rm -f "$SYS/apks/MiniStub.apk" 2>/dev/null || true
+else
+    say "正在解压 Micro-AOSP 系统镜像（约 1-2 分钟）..." "Extracting Micro-AOSP rootfs (1-2 min)..."
+    rm -f "$SYS/system.sqsh" 2>/dev/null || true
+fi
+
 rm -rf "$SYS/rootfs.new"
 mkdir -p "$SYS/rootfs.new"
 $_nice tar -xOzf "$BUNDLE" "$ROOTFS_ENTRY" | $_nice tar -xzf - -C "$SYS/rootfs.new" \
     || die "解压 rootfs 失败" "Failed to extract rootfs"
+mkdir -p "$SYS/rootfs.new/system"
 
 rm -rf "$SYS/rootfs.old"
 [ -d "$SYS/rootfs" ] && mv "$SYS/rootfs" "$SYS/rootfs.old"
@@ -606,7 +941,7 @@ chown 1000:1000 "$SYS/data/misc/profiles" "$SYS/data/misc/profiles/cur" \
 chmod 0771 "$SYS/data/misc/profiles" "$SYS/data/misc/profiles/cur" \
     "$SYS/data/misc/profiles/cur/0" "$SYS/data/misc/profiles/ref" \
     "$SYS/data/data" "$SYS/data/app" 2>/dev/null || true
-rm -rf "$SYS/data/dalvik-cache"/* 2>/dev/null || true
+rm -rf "$SYS/data/dalvik-cache"/* "$SYS/data/app"/*/oat "$SYS/data/.vd-bootart-sha" 2>/dev/null || true
 [ -f "$VD/version" ] && cp -f "$VD/version" "$SYS/version"
 
 # --- 8. Create user APK drop folder & stage preinstall APKs ---
@@ -662,9 +997,11 @@ if [ "$_pre_count" -eq 0 ] && [ "$_weread_installed" -eq 0 ]; then
     rm -f "$_mjson"
     _fetch_ok=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 "$MINI_MANIFEST_URL" -o "$_mjson" 2>/dev/null && _fetch_ok=1 || true
+        { curl -4 --http1.1 -fsSL --retry 2 --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mjson" 2>/dev/null \
+          || curl -4 --http1.1 -fsSL -k --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mjson" 2>/dev/null \
+          || curl -4 -fsSL -k --connect-timeout 10 --max-time 15 "$MINI_MANIFEST_URL" -o "$_mjson" 2>/dev/null; } && _fetch_ok=1 || true
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$_mjson" "$MINI_MANIFEST_URL" 2>/dev/null && _fetch_ok=1 || true
+        wget -q -T 15 -O "$_mjson" "$MINI_MANIFEST_URL" 2>/dev/null && _fetch_ok=1 || true
     fi
     _wr_url=""
     _wr_sha=""
@@ -675,18 +1012,22 @@ if [ "$_pre_count" -eq 0 ] && [ "$_weread_installed" -eq 0 ]; then
     rm -f "$_mjson"
     if [ -n "$_wr_url" ]; then
         mkdir -p "$SYS/preinstall"
-        _wr_part="$SYS/preinstall/weread.apk.part"
+        _wr_tag=$(printf '%s' "${_wr_sha:-default}" | cut -c1-8)
+        for _old_wrp in "$SYS/preinstall"/weread*.apk.part; do
+            [ -f "$_old_wrp" ] && [ "$_old_wrp" != "$SYS/preinstall/weread-${_wr_tag}.apk.part" ] && rm -f "$_old_wrp" 2>/dev/null || true
+        done
+        _wr_part="$SYS/preinstall/weread-${_wr_tag}.apk.part"
         _wr_dest="$SYS/preinstall/weread.apk"
-        rm -f "$_wr_part"
         say "系统已装好！正在补充下载微信读书 1.9.7 轻量去更新版（仅 37 MB）..." \
             "Downloading WeRead 1.9.7 light no-update APK (~37 MB)..."
         echo "[install] auto-downloading WeRead APK: $_wr_url -> $_wr_dest"
         _dl_ok=0
         if command -v curl >/dev/null 2>&1; then
-            mini_curl_dl "$_wr_url" "$_wr_part" "正在补充下载微信读书 1.9.7（仅 37 MB）..." "Downloading WeRead 1.9.7 (~37 MB)..." && _dl_ok=1 || true
+            # Optional 37 MB WeRead APK: fail fast on stalled Wi-Fi (3 tries, >=8 KB/s over 15s, max 90s/try) so install never hangs
+            mini_curl_dl "$_wr_url" "$_wr_part" "正在补充下载微信读书 1.9.7（仅 37 MB）..." "Downloading WeRead 1.9.7 (~37 MB)..." 3 8192 15 90 && _dl_ok=1 || true
         elif command -v wget >/dev/null 2>&1; then
             for _try in 1 2 3; do
-                wget -q -T 60 -O "$_wr_part" "$_wr_url" && { _dl_ok=1; break; } || rm -f "$_wr_part"
+                wget -q -c -T 20 --tries=1 -O "$_wr_part" "$_wr_url" && { _dl_ok=1; break; } || true
                 sleep 2
             done
         fi
@@ -709,8 +1050,7 @@ if [ "$_pre_count" -eq 0 ] && [ "$_weread_installed" -eq 0 ]; then
                     "WeRead APK verify failed, skipped (you can drop APK later)"
             fi
         else
-            rm -f "$_wr_part"
-            echo "[install] WARN: WeRead APK download failed; continuing system install"
+            echo "[install] WARN: WeRead APK download failed (partial kept for resume); continuing system install"
             say "微信读书自动下载失败，已跳过（系统安装继续，可稍后放入 APK）" \
                 "WeRead APK download failed, skipped (continuing system install)"
         fi
@@ -792,6 +1132,7 @@ fi
 echo "=== $(date) VeraDroid Mini bootstrap completed (update=$UPDATE_MODE); auto-launching ==="
 sleep 3
 mini_restore_screensaver
+[ "${_own_lock:-0}" = 1 ] && rm -rf "$INSTALL_LOCK" 2>/dev/null || true
 trap - EXIT
 export VD=/mnt/base-us/veradroid-mini
 exec sh /mnt/base-us/veradroid-mini/boot/veradroid.sh >/dev/null 2>&1 </dev/null

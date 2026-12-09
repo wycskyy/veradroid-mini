@@ -72,6 +72,20 @@ splash_update() {   # $1 = 百分比  $2 = 文字
 
 # 开机完成：放开显示桥，整屏闪刷把 Android 桌面画出来
 splash_end() {
+    # Single-core KPW3 black-screen guard: KioskActivity finishes immediately after launching $SINGLE_APP,
+    # leaving SurfaceFlinger with a black (0x00) empty frame for several seconds until $SINGLE_APP paints.
+    # Wait up to 6s for $SINGLE_APP + non-empty framebuffer before dropping the splash.
+    if [ -n "${SINGLE_APP:-}" ] && [ "$SINGLE_APP" != none ] && [ "$SINGLE_APP" != default ]; then
+        _se_i=0
+        while [ $_se_i -lt 12 ]; do
+            if pidof "$SINGLE_APP" >/dev/null 2>&1 && { [ -s "$X/fb" ] || [ -s "$X/fb.y8" ] || [ -s "$X/fb2" ]; }; then
+                usleep 500000 2>/dev/null || sleep 1
+                break
+            fi
+            usleep 500000 2>/dev/null || sleep 1
+            _se_i=$((_se_i + 1))
+        done
+    fi
     rm -f $X/ctl/sleep $W/splash.on
     epd_send FULL
 }
@@ -93,6 +107,7 @@ sp_box() { # pct：画整个框（splash_begin 里，不刷新，最后整屏刷
     sp_geom || return 0
     vp_frame $SPM $SPY $SPW $SPH 1
     vp_t $G_BX $((SPY + $(vp_sc 36))) $(vp_sc 600) $(vp_sc 32) $(vp_sc 22) "$VP_FEN" BLACK WHITE 0 "STARTING ANDROID"
+    sp_tip
     vp_bar_all 0
     date +%s > $W/splash.t0; echo 0 > $W/splash.cells; : > $W/splash.txt; touch $W/splash.on
     sp_draw "${1:-3}" "正在准备" norefresh
@@ -112,6 +127,16 @@ sp_info() { # 第一行：已用时间 + 正在优化哪个应用；第二行：
     # 慢了：告诉用户真的能做什么（2026-11-29：以前这里叫用户去强制重启，重启后再启动照样卡，屏幕还黑了）。
     # 能回 Kindle 的手势按设置里真绑了“回 Kindle”的来写（默认左下角长按 2 秒）；卡住 N 分钟没动静宿主会自己回 Kindle，不用等 10 分钟
     [ $e -ge 180 ] && i2="比平常慢，多半在优化应用，再等等。$(sp_escape_hint)卡住 $(( ${BW_QUIET_S:-300} / 60 )) 分钟没进展会自动回到 Kindle"
+}
+# 进度框上方固定两行“进去以后怎么回 Kindle”（2026-12-08：群里 2533 个提问里“怎么退出微读 / 回 Kindle”是问得最多的一类，
+# 很多人不知道要从屏幕最上沿往下拉面板）。只在开机画面画一次，跟着整屏刷新出来，不额外刷新。
+sp_tip() {
+    _tp_h=$(vp_sc 44); _tp_y=$((SPY - 2 * _tp_h - $(vp_sc 40)))
+    [ "$_tp_y" -gt "$(vp_sc 520)" ] 2>/dev/null || return 0
+    vp_t $SPM $_tp_y $SPW $_tp_h $(vp_sc 26) "$VP_FZB" BLACK WHITE 1 "进去以后：从屏幕最上沿往下拉出面板，点「返回 Kindle」回原系统"
+    _tp_e=$(sp_escape_hint); _tp_e=${_tp_e%。}
+    [ -n "$_tp_e" ] && vp_t $SPM $((_tp_y + _tp_h)) $SPW $_tp_h $(vp_sc 24) "$VP_FZR" BLACK WHITE 1 "也可以${_tp_e#想退出：}"
+    return 0
 }
 sp_escape_hint() {
     for c in TL:左上角 TR:右上角 BL:左下角 BR:右下角; do

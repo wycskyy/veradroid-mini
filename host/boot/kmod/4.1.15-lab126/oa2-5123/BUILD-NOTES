@@ -1,0 +1,2 @@
+binder.ko: Amazon oa2-5123 tree + device config; the GPL package does not reproduce every CRC of this kernel (networking types differ),
+so the imported task_tgid_nr_ns task_active_pid_ns set_user_nice got the device CRC after fieldcmp.py checked the offsets binder uses. uinput.ko unmodified.

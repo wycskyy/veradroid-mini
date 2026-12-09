@@ -12,15 +12,24 @@
 #                                                          （tools/kmod/build-zram41.sh）。放在套件目录外面：套件的编号（kmod.sets）和
 #                                                          kmod.id 都不变，0.8.13 及以前的自动更新照常（docs/imx41.md §11）。
 #                                                          只在选中的套件就是 <编号> 时加载；加载失败只记日志，不影响启动。
+#   3.10.53（Kindle 8 / KT3，5.16.2.1.1 等）：$VD/boot/kmod/3.10.53-lab126/<编号>/{binder,uinput,zram}.ko + uname-v（Mini 0.4.45 起）。
+#                                                          亚马逊 Kindle_src_5.16.2.1.1_4097490002（linux-3.10.53）+ 设备 config 编，没有 MODVERSIONS，
+#                                                          vermagic "3.10.53-lab126 preempt mod_unload ARMv7 p2v8"；put_user 走 vd_uaccess.h
+#                                                          （直接用内核的 put_user，BINDER_VERSION 返回 -22，用户 #77 的诊断里见过）。
+# 两个位置，布局相同：$VD/boot/kmod 随启动脚本 OTA 下发（0.4.45 起），先找它；再找离线包带的 $VD/kmod。
+# 已经装好的机器不用重新下载整包就能拿到新内核的模块；boot/kmod 里的套件也会盖过 $VD/kmod 里同一内核的旧套件
+# （#77 那台 KT3 的 $VD/kmod 里有一份手放的坏模块，uname-v 能对上）。
 # 内核换了（固件升级）而没有对应的模块时一律不加载：宁可起不来（有提示），也不把按别的内核编的模块塞进去。
 # 设备节点已经存在的就不加载；模块不会卸载（下次启动直接复用）。
 kmod_dir() {
-    d=$VD/kmod/$(uname -r)
-    [ -d "$d" ] || return 1
-    if ls $d/*.ko >/dev/null 2>&1; then echo $d; return 0; fi
     v=$(uname -v)
-    for s in $d/*/; do
-        [ -f "${s}uname-v" ] && kmod_unamev_has "${s}uname-v" "$v" && { echo ${s%/}; return 0; }
+    for kr in $VD/boot/kmod $VD/kmod; do
+        d=$kr/$(uname -r)
+        [ -d "$d" ] || continue
+        if ls $d/*.ko >/dev/null 2>&1; then echo $d; return 0; fi
+        for s in $d/*/; do
+            [ -f "${s}uname-v" ] && kmod_unamev_has "${s}uname-v" "$v" && { echo ${s%/}; return 0; }
+        done
     done
     return 1
 }
@@ -29,11 +38,31 @@ kmod_unamev_has() {
     while IFS= read -r kul || [ -n "$kul" ]; do [ "$kul" = "$2" ] && return 0; done < "$1"
     return 1
 }
+# kmod_binder_ready：Android 能用的 binder 已经在了（内核自带或模块已加载的 vndbinder，或 binderfs），和 container.sh 的要求一致
+kmod_binder_ready() { grep -qw vndbinder /proc/misc 2>/dev/null || grep -qw binder /proc/filesystems 2>/dev/null; }
+# kmod_binder_possible：已经有，或者能找到这个内核的模块套件。都没有就别暂停 Kindle 界面了：以前照样往下走，
+# 23 秒后容器才报 "no binder device"、屏幕上什么都没有（巡检 2026-12-08，Kindle 8 用户升到 0.4.44 后）
+kmod_binder_possible() {
+    kmod_binder_ready && return 0
+    kbp=$(kmod_dir) || return 1
+    [ -f "$kbp/binder.ko" ] || [ -f "$kbp/binder-compatbrk.ko" ]
+}
 kmod_load() {
-    d=$(kmod_dir) || { [ -d $VD/kmod/$(uname -r) ] && t "kmod: no modules for this kernel build ($(uname -v))"; return 0; }
+    d=$(kmod_dir) || {
+        if [ -d $VD/kmod/$(uname -r) ] || [ -d $VD/boot/kmod/$(uname -r) ]; then t "kmod: no modules for this kernel build ($(uname -v))"
+        elif [ -d $VD/kmod ] || [ -d $VD/boot/kmod ]; then t "kmod: no module set for kernel $(uname -r) (binder must be built in, or Android cannot start)"; fi
+        return 0; }
     for m in tun uinput binder zram; do
         [ -f "$d/$m.ko" ] || continue
-        grep -q "^$m " /proc/modules && continue
+        if grep -q "^$m " /proc/modules; then
+            # binder 已经在内存里但没人打开（refcnt 0）：先卸掉、换成这个包自己的那份。共存的完整版（#815）或用户自己手放、
+            # 按别的配置编的模块（#77 那份 BINDER_VERSION 返回 -22）都会被沿用，Android 起不来，以前只能让用户重启 Kindle
+            if [ $m = binder ] && [ "$(cat /sys/module/binder/refcnt 2>/dev/null)" = 0 ] && rmmod binder 2>>$LOG; then
+                t "kmod: unloaded an idle binder module (loaded before this start) to load this package's own"
+            else
+                continue
+            fi
+        fi
         # 内核里已经有这个设备就不加载。按 /proc/misc 判断，不看 /dev 里的节点：下面 mknod 补建的 /dev/uinput 在模块卸掉后还在，
         # 看节点的话就再也不会加载 uinput（模拟器里卸载后重启 VeraDroid 时出现过）
         case $m in
@@ -53,10 +82,11 @@ kmod_load() {
         if insmod "$ko" $a 2>>$LOG; then t "kmod: loaded $m (${ko##*/})"; else t "kmod: insmod ${ko##*/} failed"; fi
     done
     # 可选模块（只有 4.1 的套件有）：ZRAM_MB=0 时不加载
-    x=$VD/kmod/extra/$(uname -r)/${d##*/}
-    if [ "$d" != "$VD/kmod/$(uname -r)" ] && [ -f "$x/zram.ko" ] && [ "${ZRAM_MB:-0}" -gt 0 ] 2>/dev/null \
+    kr=${d%%/$(uname -r)*}   # $VD/boot/kmod 或 $VD/kmod
+    x=$VD/boot/kmod/extra/$(uname -r)/${d##*/}; [ -f "$x/zram.ko" ] || x=$VD/kmod/extra/$(uname -r)/${d##*/}   # 套件可能在 boot/kmod，它的 extra 还在离线包里
+    if [ "$d" != "$kr/$(uname -r)" ] && [ -f "$x/zram.ko" ] && [ "${ZRAM_MB:-0}" -gt 0 ] 2>/dev/null \
        && ! grep -q '^zram ' /proc/modules && [ ! -e /sys/block/zram0 ]; then
-        if insmod "$x/zram.ko" num_devices=1 2>>$LOG; then t "kmod: loaded zram (extra/${d##*/})"; else t "kmod: insmod extra/${d##*/}/zram.ko failed"; fi
+        if insmod "$x/zram.ko" num_devices=1 2>>$LOG; then t "kmod: loaded zram (${x#$VD/})"; else t "kmod: insmod ${x#$VD/}/zram.ko failed"; fi
     fi
     # 没有 devtmpfs 自动建节点时，按 /proc/misc 里的次设备号补建（misc 主设备号 10）
     for n in vndbinder:vndbinder tun:net/tun uinput:uinput; do

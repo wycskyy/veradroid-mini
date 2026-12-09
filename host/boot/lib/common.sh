@@ -31,14 +31,19 @@ VM_STYLE=bind   # legacy 也用挂载点（和 pw6 / k49 一样）：data/media/
 # （PW3 5.16 的会）。没有它时 Android 的 PackageManager 每次开机给 /data/user_de/0 打 user.serial 失败（getxattr ENOTSUP），
 # 当成“用户目录坏了”整个删掉——而 user_de/0 是指向 /data/data 的链接，于是所有应用的数据都被删光
 # （pw2-5122 模拟器实测：DownloadProvider 打不开数据库、android.process.media 反复崩溃、错误对话框挡住返回键）。
-LOOPOPT_TURBO=rw,noatime,nodiratime,barrier=0,commit=60
+# 2026-12-07：去掉 barrier=0（12-05 加的）。loop-on-vfat 关了写屏障，强制重启（长按电源键很常见）时 ext4 日志会乱序落盘，
+# 微信读书 / PackageManager 数据库可能损坏、e2fsck 修不回来；noatime + commit=60 保留。
+LOOPOPT_TURBO=rw,noatime,nodiratime,commit=60
 LOOPOPT=rw,noatime,nodiratime
 LOOPOPT_BASE=rw,noatime
 case "$(uname -r)" in 3.*)
-    LOOPOPT_TURBO=rw,noatime,nodiratime,barrier=0,commit=60,user_xattr
+    LOOPOPT_TURBO=rw,noatime,nodiratime,commit=60,user_xattr
     LOOPOPT=rw,noatime,nodiratime,user_xattr
     LOOPOPT_BASE=rw,noatime,user_xattr ;;
 esac
+# 2026-12-08 站长决定：老机型（3.x / 4.1 内核，loop-on-vfat + 老 eMMC）恢复 barrier=0。12-07 去掉后老机型普遍反馈“更新后卡出翔”
+# （KPW3 / KO3 / KPW2，巡检 #9）：写屏障让每次 fsync 都强制刷盘。代价：长按电源键强制重启时有小概率写坏数据。新机型（4.9+）保持写屏障。
+case "$(uname -r)" in 3.*|4.1.*) LOOPOPT_TURBO="$LOOPOPT_TURBO,barrier=0" ;; esac
 _lm_log() { type t >/dev/null 2>&1 && t "storage: mounted $1 ($2)" || true; }
 loop_mount() { # img dir
     if mount -o "loop,$LOOPOPT_TURBO" "$1" "$2" 2>/dev/null; then
@@ -111,6 +116,36 @@ img_holders() { # loopN...
         [ -n "$h" ] && echo "$n"
     done
 }
+# 释放挂在系统盘内部文件的内核级引用（嵌套 loop 如 $SYS/system.sqsh、以及 /proc/swaps 里的 $SYS/vdswap.img）：
+# 这些引用都在内核里，不会出现在任何用户进程的 /proc/*/fd 或 maps 中，导致 img_holders 为空却 losetup -d EBUSY（诊断 #619/#620）
+img_release_nested() {
+    # Unmount any leftover per-file RO font bind-mounts under WeRead/Fonts before detaching loops
+    awk '/\/data\/media\/0\/WeRead\/Fonts\// { m=$2; gsub(/\\040/, " ", m); print length(m), m }' /proc/mounts 2>/dev/null | sort -rn | while read -r _ _ir_fm; do
+        umount "$_ir_fm" 2>/dev/null || umount -l "$_ir_fm" 2>/dev/null || true
+    done
+    if [ -n "$SYS" ] && [ -r /proc/swaps ]; then
+        awk -v s="$SYS/" 'NR>1 && index($1, s) == 1 {print $1}' /proc/swaps 2>/dev/null | while read -r _ir_sw; do
+            [ -n "$_ir_sw" ] || continue
+            swapoff "$_ir_sw" 2>/dev/null && t "storage: disabled leftover swapfile $_ir_sw"
+        done
+    fi
+    for _ir_bf in /sys/block/loop*/loop/backing_file; do
+        [ -r "$_ir_bf" ] || continue
+        _ir_f=
+        read -r _ir_f < "$_ir_bf" 2>/dev/null || continue
+        case "$_ir_f" in
+            "$SYS"/*)
+                _ir_d=${_ir_bf%/loop/backing_file}; _ir_l=${_ir_d##*/}
+                _ir_dev=$(loop_dev "$_ir_l")
+                awk -v d="$_ir_dev" -v e="/dev/$_ir_l" '$1 == d || $1 == e {print length($2), $2}' /proc/mounts 2>/dev/null | sort -rn | while read -r _ _ir_m; do
+                    umount "$_ir_m" 2>/dev/null || umount -l "$_ir_m" 2>/dev/null || true
+                done
+                losetup -d "$_ir_dev" 2>/dev/null || losetup -d "/dev/$_ir_l" 2>/dev/null || true
+                t "storage: detached nested loop $_ir_l ($_ir_f)" ;;
+        esac
+    done
+    return 0
+}
 # 结束占着系统盘的残留进程、卸掉这些 loop 的残留挂载（只在 Android 没在运行时）。storage_mount 摘 loop 摘不掉时调用。
 img_release() { # loopN...
     [ $# -gt 0 ] || return 0
@@ -125,6 +160,7 @@ img_release() { # loopN...
         k=0; while [ $k -lt 20 ]; do a=; for p in $hl; do kill -0 $p 2>/dev/null && a=1; done; [ -n "$a" ] || break; usleep 100000; k=$((k + 1)); done
         for p in $hl; do kill -9 $p 2>/dev/null; done
     fi
+    img_release_nested
     for l in "$@"; do
         awk -v d="$(loop_dev $l)" -v e="/dev/$l" '$1 == d || $1 == e {print length($2), $2}' /proc/mounts | sort -rn | while read -r _ m; do
             umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; t "storage: dropped a leftover mount of the system image at $m"
@@ -154,6 +190,7 @@ storage_mount() {
         # 而这时 Kindle 界面在前台、提示被书库重画盖掉：用户看到的是“正在打开”之后什么都没有，只有重启 Kindle 才好
         # （pw5-5192 模拟器用一个占着镜像的 loop 复现）。Android 没在运行时，占着我们自己系统盘的只可能是 VeraDroid 的残留：结束它们再摘。
         [ $i = 3 ] && img_release $(img_loops)
+        [ $i = 10 ] && img_release_nested
         i=$((i + 1)); [ $i -ge 25 ] && { t "storage: system image still attached to $(img_loops | tr '\n' ' ')(previous run not finished; holders: $(img_holders $(img_loops) | tr '\n' ' '))"; return 1; }
         usleep 200000
     done
@@ -174,7 +211,14 @@ storage_mount() {
         fi
         echo "-- $(date) e2fsck rc=$rc" >>/mnt/base-us/veradroid-mini/logs/fsck.log
     fi
-    loop_mount "$SYSTEM_IMG" "$SYS" || return 1
+    _sm_ok=0
+    for _sm_try in 1 2 3; do
+        if loop_mount "$SYSTEM_IMG" "$SYS"; then _sm_ok=1; break; fi
+        img_release_nested
+        for l in $(img_loops); do losetup -d "$(loop_dev $l)" 2>/dev/null || true; done
+        usleep 300000 2>/dev/null || sleep 1
+    done
+    [ "$_sm_ok" = 1 ] || return 1
     for l in $(img_loops); do
         [ -w "/sys/block/$l/queue/read_ahead_kb" ] && echo "${LOOP_READAHEAD_KB:-64}" > "/sys/block/$l/queue/read_ahead_kb" 2>/dev/null || true
     done
@@ -224,6 +268,8 @@ sys_holders_kill() {
 }
 storage_umount() {
     sync 2>/dev/null || true
+    # 先释放在系统盘内部文件上建立的 swapfile 和嵌套 loop（如 $SYS/system.sqsh），否则 umount $SYS 或 losetup -d 报 EBUSY
+    img_release_nested
     # Host-ns leftovers under $SYS (notably after_boot binder_repair bind on
     # $R/dev/binder, or binderfs) keep umount(SYS) busy → Kindle cannot drop
     # userstore (/mnt/us) at shutdown (mntus EBUSY/32) and loop0 needs journal
@@ -304,13 +350,50 @@ wifi_set() { # 0|1
     if [ -n "$wd" ]; then
         wn=$(wifi_dis wan); [ "$1" = 1 ] && wv=0 || wv=1
         echo "{ wan = (${wn:-0}), wifi = ($wv) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1
+        [ "$1" = 0 ] && vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 0 >/dev/null 2>&1 || true
         [ "$1" = 1 ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)" = 0 ] && vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1
     else vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable "$1"; fi
 }
+# wifi_set 0 也会 lipc-set-prop com.lab126.wifid enable 0（真正停掉无线）。这个开关 Kindle 自己的界面不会去开，而且重启后还在：
+# 以前回 Kindle 时只清 disableInterfaces，从不把它改回 1，结果原系统的 Wi-Fi 打不开、重启也搜不到网络
+# （2026-12-07 小红书 P0：Kindle 2022 刷 Mini 后原系统 Wi-Fi 坏了）。离开 Android 时一律交还 wifid，
+# 用户在 Mini 里关掉的 Wi-Fi 回 Kindle 时改成飞行模式（见 wifi_restore_iface；disableInterfaces 在 Kindle 设置里打不开）。
+# 只修“不一致”：Kindle 认为 Wi-Fi 开着（接口没被 disableInterfaces 关、也不是飞行模式），wifid 却停着 = 原系统显示开着却搜不到网络。
+# Kindle 认为关着时不动（disableInterfaces 会带着 wifid 一起变，用户在 Kindle 设置里一开就好，也尊重用户在 Mini 里的关闭）。
+wifi_wifid_heal() {
+    [ "$(wifi_state 2>/dev/null)" = 1 ] || return 0
+    [ "$(vd_timeout 5 lipc-get-prop com.lab126.wifid enable 2>/dev/null | tr -d ' \r\n')" = 0 ] || return 0
+    vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+    type t >/dev/null 2>&1 && t "wifi: wifid enable was 0, handed back to Kindle (enable=1)"
+    return 0
+}
 wifi_restore_iface() {
-    [ "$(wifi_dis wifi)" = 1 ] || return 0
-    wn=$(wifi_dis wan)
-    echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+    wifi_wifid_heal
+    # Honor user's explicit Wi-Fi OFF inside VeraDroid when returning to Kindle (KT6/5.18+ bug fix)
+    if [ -f "$W/wifi.useroff" ]; then
+        rm -f "$W/wifi.sleepoff" "$W/wifi.idleoff" 2>/dev/null
+        # 用户在 VeraDroid 里关的 Wi-Fi：回 Kindle 时不能留着 disableInterfaces wifi=1——Kindle 自己的设置界面看不到、打不开它，
+        # 重启后还在，原系统显示 Wi-Fi 开着却搜不到任何网络（2026-12-08 momo，诊断 #813 PW6）。换成 Kindle 界面里能直接打开的
+        # 飞行模式（wirelessEnable=0），Wi-Fi 照样是关的，用户在 Kindle 设置里一点就开。
+        if [ "$(wifi_dis wifi)" = 1 ]; then
+            wn=$(wifi_dis wan)
+            echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+            vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 0 >/dev/null 2>&1 || true
+            type t >/dev/null 2>&1 && t "wifi: user turned wifi off in VeraDroid; handed back to Kindle as airplane mode (switchable in Kindle settings), cleared disableInterfaces"
+        fi
+        return 0
+    fi
+    rm -f "$W/wifi.idleoff" "$W/wifi.idle" 2>/dev/null
+    if [ -f "$W/wifi.sleepoff" ]; then
+        rm -f "$W/wifi.sleepoff"
+        wifi_set 1 >/dev/null 2>&1 || true
+    fi
+    if [ "$(wifi_dis wifi)" = 1 ]; then
+        wn=$(wifi_dis wan)
+        echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+    fi
+    # 接口放开了，wifid 不一定跟着回来（wifi_set 0 单独写过 enable 0）：再核对一次
+    wifi_wifid_heal
 }
 alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
 # 当前（子）shell 的唯一临时后缀（写入变量 $1）：BusyBox ash / POSIX sh 的子 shell 共享父 $$，

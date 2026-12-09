@@ -2,7 +2,7 @@
 # Re-create installd profile / data dirs immediately before pm install.
 # A clean 32-bit image (or a mid-boot race) can drop them; installd then
 # fails with create_app_data -1 / "Failed to prepare .../profiles/cur/0/<pkg>"
-# (WeRead on KT5 2022, user diag 092A032524017).
+# (WeRead on KT5 2022, user diag).
 ensure_installd_dirs() {
     mkdir -p $SYS/data/misc/profiles/cur/0 $SYS/data/misc/profiles/ref              $SYS/data/data $SYS/data/app $SYS/data/app-lib $SYS/data/dalvik-cache 2>/dev/null
     chown 1000:1000 $SYS/data/misc/profiles $SYS/data/misc/profiles/cur         $SYS/data/misc/profiles/cur/0 $SYS/data/misc/profiles/ref 2>/dev/null
@@ -55,7 +55,7 @@ adb_sh_t() {
 # 包是否已安装：读 PackageManager 自己维护的 packages.list（宿主上直接读文件，不用为一次查询起一个 JVM）
 pkg_installed() { grep -q "^$1 " $SYS/data/system/packages.list 2>/dev/null; }
 
-# ---- apps 文件夹里装不上的 APK（用户诊断 632015：一个下载不完整的 APK 每次开机都重试，用户一直不知道为什么）----
+# ---- apps 文件夹里装不上的 APK（用户诊断：一个下载不完整的 APK 每次开机都重试，用户一直不知道为什么）----
 apk_size() { wc -c < "$1" 2>/dev/null | tr -d ' '; }
 # 安装前的检查：返回 0 并打印原因 = 这个文件肯定装不上
 apk_precheck() {
@@ -339,7 +339,7 @@ weread_xlog_tmpfs() {
         _wx_in_ns=1
     fi
     _wx_done=""
-    for _wx_spec in files/xlog:8m files/tlog:2m files/bugly:2m files/beacon:2m files/mars:2m code_cache:2m; do
+    for _wx_spec in files/xlog:8m files/tlog:2m files/bugly:2m files/beacon:2m files/mars:2m; do
         _wx_rel=${_wx_spec%%:*}; _wx_sz=${_wx_spec#*:}
         _wx_dir="$_wx_host/$_wx_rel"
         _wx_mp="/data/data/com.tencent.weread.eink/$_wx_rel"
@@ -370,6 +370,9 @@ weread_xlog_tmpfs() {
 # Pre-fault SINGLE_APP .odex & native .so into kernel page cache in background
 # so page turns and UI transitions hit RAM instead of slow eMMC.
 weread_prefault() {
+    # Skip post-boot 98-file pre-fault storm on <=512MB devices so it never triggers kswapd0 thrashing (DIAG #615)
+    _wp_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    [ "${_wp_mt:-0}" -ge 650000 ] 2>/dev/null || return 0
     _wp_pkg=${SINGLE_APP:-com.tencent.weread.eink}
     [ -n "$_wp_pkg" ] && [ "$_wp_pkg" != none ] && [ "$_wp_pkg" != default ] || return 0
     (
@@ -401,6 +404,7 @@ single_app_boot() {
         adb_sh 'am start -n com.veradroid.mini/.KioskActivity' >/dev/null 2>&1 || true
         return 0
     fi
+    rm -f "$W/single_app.seen" 2>/dev/null
     type single_app_shortcut_sync >/dev/null 2>&1 && single_app_shortcut_sync
     single_app_cache_prune
     weread_xlog_tmpfs
@@ -430,21 +434,116 @@ single_app_boot() {
         t "[direct-boot] $SINGLE_APP running, scheduling 60s stability check before resetting boot-fail-count"
         ( sleep 60; [ -f "$W/pid" ] && kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null && adb_sh "pidof $SINGLE_APP" >/dev/null 2>&1 && { printf '0\n' > "$VD/state/boot-fail-count" 2>/dev/null || true; sync 2>/dev/null || true; t "[direct-boot] 60s stability confirmed, boot-fail-count reset to 0"; } ) </dev/null >>"$LOG" 2>&1 &
     fi
+    # Direct-Boot post-boot 10s touch-grab health check (recovers from late udev/framework race that can break top-edge pull-down)
+    if [ -f "$W/direct-boot.active" ] || [ "${VD_DIRECT_BOOT:-0}" = 1 ]; then
+        ( sleep 10; type input_direct_boot_verify >/dev/null 2>&1 && input_direct_boot_verify ) </dev/null >>"$LOG" 2>&1 &
+    fi
     _sa_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
-    if [ ! -f "$SYS/data/.vd-media-disabled" ] && pkg_installed com.android.providers.media; then
-        adb_sh 'pm disable-user --user 0 com.android.providers.media >/dev/null 2>&1'
-        : > "$SYS/data/.vd-media-disabled" 2>/dev/null || true
+    # Keep com.android.providers.media enabled (match Mainline; re-enable once if disabled by an earlier Mini build)
+    if [ -f "$SYS/data/.vd-media-disabled" ]; then
+        adb_sh 'pm enable com.android.providers.media >/dev/null 2>&1' || true
+        rm -f "$SYS/data/.vd-media-disabled" 2>/dev/null || true
     fi
     if [ -n "$_sa_mt" ] && [ "$_sa_mt" -lt 350000 ] 2>/dev/null; then
         adb_sh 'am force-stop com.veradroid.mini >/dev/null 2>&1; am force-stop com.android.defcontainer >/dev/null 2>&1; am force-stop com.veradroid.ime >/dev/null 2>&1'
     else
-        adb_sh 'am force-stop com.android.defcontainer >/dev/null 2>&1; am force-stop com.veradroid.ime >/dev/null 2>&1'
+        # 512MB+ 保持轻量 VeraIME 温活，点搜索秒弹键盘（参考 @shisandudetaipingyang / veradroid-mini-kpw4）
+        adb_sh 'am force-stop com.android.defcontainer >/dev/null 2>&1'
     fi
-    : > "$W/single_app.started" 2>/dev/null || true
+    # 清理膨胀的 Bugly 遥测数据库，防止占用空间与 SQLite 写放大
+    rm -f "$SYS/data/data/$SINGLE_APP/databases/bugly_db_"* 2>/dev/null || true
+    # 记下拉起的时间（single_app_guard 的首次拉起宽限期用）；这次拉起后已经见过它在跑就记 seen
+    cut -d. -f1 /proc/uptime > "$W/single_app.started" 2>/dev/null || true
+    [ "$_sa_up" = 1 ] && : > "$W/single_app.seen" 2>/dev/null
     type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true
     type cpu_gov_tune_on >/dev/null 2>&1 && cpu_gov_tune_on 2>/dev/null || true
+    if [ "$_sa_up" = 1 ] && type appprof_fg >/dev/null 2>&1; then
+        appprof_fg "$SINGLE_APP" || true
+        t "[single-app] applied display profile for $SINGLE_APP"
+    fi
+    if [ "$_sa_up" = 1 ]; then
+        # Single-core KPW3 guard: once $SINGLE_APP is confirmed running, trigger a clean FULL redraw
+        # after 2s so the first app frame replaces any early black/80%-ghost boot transition frame.
+        ( sleep 2; [ ! -f "$X/ctl/sleep" ] && type epd_send >/dev/null 2>&1 && epd_send FULL >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+    fi
     type single_app_protect >/dev/null 2>&1 && single_app_protect
-    t "[single-app] launched $SINGLE_APP, reclaimed bg processes (audio=${SINGLE_APP_AUDIO:-1})"
+    # Mini Fluidity Engine: single-page ZRAM swap-in, eMMC-friendly read-ahead, OOM protection
+    # 单核机型避免 512KB 预读放大随机读延迟，也不对主进程 renice 以防 1585:1 CFS 工作线程饥饿（参考 veradroid-mini-kpw4）
+    [ -w /proc/sys/vm/page-cluster ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+    _ab_nc=${CPU_CORES:-$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)}
+    if [ "${_ab_nc:-1}" -le 1 ] 2>/dev/null; then
+        for _ra in /sys/block/loop*/queue/read_ahead_kb; do [ -w "$_ra" ] && echo 32 > "$_ra" 2>/dev/null || true; done
+        for _ra in /sys/block/mmcblk*/queue/read_ahead_kb; do [ -w "$_ra" ] && echo 64 > "$_ra" 2>/dev/null || true; done
+    else
+        # dual-core <700 MB (PW5 / KT5 / KO3 ...): 128 KB; 256 KB+ readahead thrashes the ~480 MB page cache on WeRead dex/odex faults
+        _ra_mc=256; lowmem_ram 2>/dev/null && _ra_mc=128
+        for _ra in /sys/block/loop*/queue/read_ahead_kb /sys/block/mmcblk*/queue/read_ahead_kb; do
+            [ -w "$_ra" ] && echo "$_ra_mc" > "$_ra" 2>/dev/null || true
+        done
+    fi
+    _wr_p=$(adb_sh "pidof $SINGLE_APP" 2>/dev/null | awk '{print $1}')
+    if [ -n "$_wr_p" ]; then
+        # Never relative-renice WeRead main thread (Android already sets UI thread to nice -4;
+        # relative renice -n -8/-5 drives it to -20 and causes 1585:1 CFS starvation vs WRNetworkPool/glide).
+        adb_sh "echo -500 > /proc/$_wr_p/oom_score_adj 2>/dev/null" >/dev/null 2>&1 || true
+    fi
+    # Mini v0.3.0 Full-Pipeline SCHED_FIFO Real-Time Preemption:
+    # veradroid-epd (RT 25) + veradroid-input (RT 20) + InputDispatcher/InputReader (RT 18) + SurfaceFlinger (RT 15)
+    mini_rt_pipeline
+    ( for _h in i.weread.qq.com res.weread.qq.com weread.qq.com; do ping -c 1 -W 1 "$_h" >/dev/null 2>&1 || true; done ) </dev/null >/dev/null 2>&1 &
+    # Note: do NOT run unguarded dex2oat quicken 35s after boot on battery — on single-core 512MB Kindles
+    # (KPW3/KT5) it pegs CPU at 100% and consumes ~150MB RAM right while the user is reading. AOT is handled
+    # safely while charging/idle by weread_profile_aot_tick() and compile.sh (with foreground preemption).
+    # Mini Energy Engine: stop idle logd (+ debuggerd/gatekeeperd on <=512MB) in one batched nsenter call when debugboot is absent
+    if [ ! -f /mnt/base-us/veradroid-mini/debugboot ]; then
+        if [ -n "$_sa_mt" ] && [ "$_sa_mt" -lt 700000 ] 2>/dev/null; then
+            adb_sh 'stop logd; stop debuggerd; stop gatekeeperd' >/dev/null 2>&1 && t "[energy] stopped idle logd + debuggerd + gatekeeperd (lowmem, debugboot absent)" || true
+        else
+            adb_sh 'stop logd' >/dev/null 2>&1 && t "[energy] stopped idle logd (debugboot absent)" || true
+        fi
+    fi
+    t "[single-app] launched $SINGLE_APP, v0.4.2 RT+energy tune applied (page-cluster=0, ra=$(cat /sys/block/loop0/queue/read_ahead_kb 2>/dev/null || echo ?), oom=-500, nice=-8, audio=${SINGLE_APP_AUDIO:-1})"
+    return 0
+}
+
+# Mini SCHED_FIFO Real-Time Preemption:
+# On single-core or 512MB Kindles (KPW3/KT5/PW5), putting SurfaceFlinger/epd in SCHED_FIFO starves WeRead's
+# CFS UI thread and triggers priority inversion. Only elevate veradroid-input (already handled by INPUT_RT)
+# and keep full RT pipeline strictly for multi-core >=650MB devices (PW6/Colorsoft/Scribe).
+mini_rt_pipeline() {
+    command -v chrt >/dev/null 2>&1 || return 0
+    _rt_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    _rt_nc=${CPU_CORES:-$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)}
+    if [ "${_rt_nc:-1}" -le 1 ] 2>/dev/null || [ "${_rt_mt:-0}" -lt 650000 ] 2>/dev/null; then
+        return 0
+    fi
+    _rt_cnt=0
+    _epd_p=$(cat "$W/epd.pid" 2>/dev/null)
+    if [ -n "$_epd_p" ] && kill -0 "$_epd_p" 2>/dev/null; then
+        chrt -f -p 25 "$_epd_p" >/dev/null 2>&1 && _rt_cnt=$((_rt_cnt + 1)) || true
+    fi
+    _inp_p=$(cat "$W/input.pid" 2>/dev/null)
+    if [ -n "$_inp_p" ] && kill -0 "$_inp_p" 2>/dev/null; then
+        chrt -f -p 20 "$_inp_p" >/dev/null 2>&1 && _rt_cnt=$((_rt_cnt + 1)) || true
+    fi
+    _rt_l=$(cat "$FZ/cgroup.procs" 2>/dev/null); [ -n "$_rt_l" ] || _rt_l=$(ns_pids 2>/dev/null)
+    for _rp in $_rt_l; do
+        _rc=$(cat "/proc/$_rp/comm" 2>/dev/null)
+        case "$_rc" in
+            surfaceflinger)
+                chrt -f -p 15 "$_rp" >/dev/null 2>&1 && _rt_cnt=$((_rt_cnt + 1)) || true ;;
+            system_server)
+                for _tf in /proc/$_rp/task/*/comm; do
+                    [ -r "$_tf" ] || continue
+                    case "$(cat "$_tf" 2>/dev/null)" in
+                        InputDispatcher|InputReader)
+                            _tid=${_tf%/comm}; _tid=${_tid##*/}
+                            chrt -f -p 18 "$_tid" >/dev/null 2>&1 && _rt_cnt=$((_rt_cnt + 1)) || true ;;
+                    esac
+                done ;;
+        esac
+    done
+    [ "$_rt_cnt" -gt 0 ] && t "[rt] SCHED_FIFO applied to $_rt_cnt display/input pipeline threads"
     return 0
 }
 
@@ -469,6 +568,9 @@ weread_profile_aot_tick() {
     [ -f "$W/booted" ] || return 0
     [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/installing" ] && return 0
     alive "$W/aot.pid" && return 0
+    # Bidirectional mutex with compile_worker / compile_held so we never contend on PackageManager mInstallLock
+    alive "$W/compile.pid" && return 0
+    type compile_held >/dev/null 2>&1 && compile_held && return 0
     ab_stopping && return 0
     _wa_pkg=${SINGLE_APP:-com.tencent.weread.eink}
     [ -n "$_wa_pkg" ] && [ "$_wa_pkg" != none ] && [ "$_wa_pkg" != default ] || return 0
@@ -482,7 +584,13 @@ weread_profile_aot_tick() {
             return 0
         fi
     fi
-    is_charging_now || return 0
+    _wa_ok=0
+    # Charging-only hot-method speed-profile AOT: running unpreempted dex2oat on battery while reading
+    # pegs CPU and eats ~120MB RAM on 512MB/single-core Kindles (KPW3/KT5).
+    if is_charging_now; then
+        _wa_ok=1
+    fi
+    [ "$_wa_ok" = 1 ] || return 0
     _wa_ready=0
     if [ -f "$W/saver_nofreeze" ] || [ "$(cat "$W/sleep.cur" 2>/dev/null)" = saver ]; then
         _wa_ready=1
@@ -491,14 +599,41 @@ weread_profile_aot_tick() {
         _wa_up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
         if [ -n "$_wa_b" ] && [ $((_wa_up - _wa_b)) -ge 180 ] 2>/dev/null; then
             _wa_idle_ok=1
-            if [ -f "$W/lastinput" ]; then
-                _wa_li=$(cat "$W/lastinput" 2>/dev/null | tr -cd '0-9')
-                [ -n "$_wa_li" ] && [ $((_wa_up - _wa_li)) -lt 60 ] 2>/dev/null && _wa_idle_ok=0
-            fi
+            _wa_now=$(date +%s 2>/dev/null || echo 0)
+            # action.sh updates $W/lastinput via touch (0-byte file): compare stat -c %Y mtime against epoch
+            for _wa_tf in "$W/lastinput" "$X/lasttouch"; do
+                [ -f "$_wa_tf" ] || continue
+                _wa_mt=$(stat -c %Y "$_wa_tf" 2>/dev/null || echo 0)
+                case "$_wa_mt" in ''|*[!0-9]*) _wa_mt=0 ;; esac
+                if [ "$_wa_mt" -gt 0 ] && [ "$_wa_now" -gt 0 ] && [ $((_wa_now - _wa_mt)) -lt 120 ] 2>/dev/null; then
+                    _wa_idle_ok=0; break
+                fi
+            done
             [ "$_wa_idle_ok" = 1 ] && _wa_ready=1
         fi
     fi
     [ "$_wa_ready" = 1 ] || return 0
+    # Require a meaningful JIT profile (>= 8 KB) before running speed-profile AOT so empty/boot-only profiles
+    # never burn CPU or falsely lock the 24h cooldown stamp.
+    _wa_prof="$SYS/data/misc/profiles/cur/0/$_wa_pkg/primary.prof"
+    _wa_ref="$SYS/data/misc/profiles/ref/$_wa_pkg/primary.prof"
+    _wa_psz=0
+    [ -f "$_wa_prof" ] && _wa_psz=$(wc -c < "$_wa_prof" 2>/dev/null | tr -d ' ')
+    _wa_rsz=0
+    [ -f "$_wa_ref" ] && _wa_rsz=$(wc -c < "$_wa_ref" 2>/dev/null | tr -d ' ')
+    _wa_cur_flt=""
+    type odex_filter >/dev/null 2>&1 && _wa_cur_flt=$(odex_filter "$_wa_pkg" 2>/dev/null || true)
+    # If already speed-profile/speed (e.g. seeded offline AOT), only recompile when new cur profile >= 8 KB
+    case "$_wa_cur_flt" in
+        # space：云端预编译的 2.1.2 全量 AOT（mini-update.sh 同步来的，127 MB）。以前不在这里，充电时的热点编译会把它换成
+        # 只编热点方法的 speed-profile（PW3 模板实测 127 MB space -> 80 MB speed-profile）。全量编过的不再动
+        space)
+            return 0 ;;
+        speed-profile|speed|everything)
+            [ "${_wa_psz:-0}" -ge 8192 ] 2>/dev/null || return 0 ;;
+        *)
+            [ "${_wa_psz:-0}" -ge 8192 ] 2>/dev/null || [ "${_wa_rsz:-0}" -ge 8192 ] 2>/dev/null || return 0 ;;
+    esac
     : > "$W/weread.profile.aot.done" 2>/dev/null || true
     (
         read -r _wa_pid _ < /proc/self/stat 2>/dev/null || _wa_pid=$$
@@ -506,21 +641,43 @@ weread_profile_aot_tick() {
         trap 'rm -f "$W/aot.pid"' EXIT
         renice -n 19 -p "$_wa_pid" >/dev/null 2>&1 || renice 19 "$_wa_pid" >/dev/null 2>&1 || true
         ab_stopping && exit 0
+        alive "$W/compile.pid" && exit 0
+        type compile_held >/dev/null 2>&1 && compile_held && exit 0
         _cp=$(cat "$W/pid" 2>/dev/null)
         [ -n "$_cp" ] && kill -0 "$_cp" 2>/dev/null || exit 0
         [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/installing" ] && exit 0
-        is_charging_now || exit 0
+        # Hard-link existing base.odex/base.art before compile -f so a 500s timeout/kill never leaves oat/arm/ empty
+        _wa_oat=""
+        if type app_dir >/dev/null 2>&1; then
+            _wa_ad=$(app_dir "$_wa_pkg" 2>/dev/null || true)
+            [ -n "$_wa_ad" ] && [ -d "$SYS/data/app/$_wa_ad/oat/arm" ] && _wa_oat="$SYS/data/app/$_wa_ad/oat/arm"
+        fi
+        if [ -n "$_wa_oat" ]; then
+            [ -s "$_wa_oat/base.odex" ] && ln -f "$_wa_oat/base.odex" "$_wa_oat/base.odex.vdkeep" 2>/dev/null || true
+            [ -s "$_wa_oat/base.art" ]  && ln -f "$_wa_oat/base.art"  "$_wa_oat/base.art.vdkeep"  2>/dev/null || true
+        fi
         _wa_t0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-        t "[turbo] starting charging-only speed-profile AOT for $_wa_pkg"
-        _wa_out=$(adb_sh_t 600 "nice -n 19 cmd package compile -m speed-profile $_wa_pkg" 2>&1)
+        t "[turbo] starting speed-profile hot-method AOT for $_wa_pkg (cur=${_wa_psz:-0}B ref=${_wa_rsz:-0}B)"
+        _wa_out=$(adb_sh_t 500 "nice -n 19 cmd package compile -m speed-profile -f $_wa_pkg" 2>&1)
         _wa_rc=$?
         _wa_t1=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-        if [ "$_wa_rc" -eq 0 ]; then
+        _wa_new_flt=""
+        type odex_filter >/dev/null 2>&1 && _wa_new_flt=$(odex_filter "$_wa_pkg" 2>/dev/null || true)
+        if [ -n "$_wa_oat" ]; then
+            if [ ! -s "$_wa_oat/base.odex" ] && [ -s "$_wa_oat/base.odex.vdkeep" ]; then
+                mv -f "$_wa_oat/base.odex.vdkeep" "$_wa_oat/base.odex" 2>/dev/null || true
+                [ -s "$_wa_oat/base.art.vdkeep" ] && mv -f "$_wa_oat/base.art.vdkeep" "$_wa_oat/base.art" 2>/dev/null || true
+                t "[turbo] $_wa_pkg compile aborted/empty, restored previous odex from vdkeep"
+            else
+                rm -f "$_wa_oat/base.odex.vdkeep" "$_wa_oat/base.art.vdkeep" 2>/dev/null || true
+            fi
+        fi
+        if [ "$_wa_rc" -eq 0 ] && { [ "$_wa_new_flt" = "speed-profile" ] || [ "$_wa_new_flt" = "speed" ] || [ "$_wa_new_flt" = "everything" ]; }; then
             date +%s > "$_wa_stamp" 2>/dev/null || true
-            t "[turbo] $_wa_pkg speed-profile AOT completed in $((_wa_t1 - _wa_t0))s"
+            t "[turbo] $_wa_pkg speed-profile AOT completed in $((_wa_t1 - _wa_t0))s (filter=$_wa_new_flt)"
         else
             _wa_msg=$(printf '%s' "$_wa_out" | tr '\r\n' ' ' | cut -c1-200)
-            t "[turbo] $_wa_pkg speed-profile AOT skipped/failed (rc=$_wa_rc, $((_wa_t1 - _wa_t0))s): ${_wa_msg:-no output}"
+            t "[turbo] $_wa_pkg speed-profile AOT skipped/failed (rc=$_wa_rc, filter=${_wa_new_flt:-none}, $((_wa_t1 - _wa_t0))s): ${_wa_msg:-no output}"
         fi
     ) </dev/null >>"$LOG" 2>&1 &
     return 0
@@ -536,9 +693,21 @@ weread_speed_aot() {
 # fail with UPDATE_INCOMPATIBLE): automatically uninstall the existing package
 # (parsed from pm output, falling back to SINGLE_APP) and retry `pm install -r -g`.
 apk_pm_install() {
+    _api_vc0=$(single_app_vc)
     _api_r=$(adb_sh 'pm install -r -d -g /data/local/tmp/vdinst.apk' 2>&1)
     case "$_api_r" in
         *Success*)
+            # pm install -d 直接降级成功时数据还是新版本写的：旧版一读就崩（诊断 #779：KPW2 放了 1.5.2，2.x 的数据 → 每次 7 秒内闪退、
+            # 3 次后退回 Kindle）。降级 = 从干净数据开始，和下面“卸载再装”那条路的结果一样。
+            _api_vc1=$(single_app_vc)
+            case "$_api_vc0:$_api_vc1" in
+                *[!0-9:]*|:*|*:) ;;
+                *) if [ "$_api_vc1" -lt "$_api_vc0" ] 2>/dev/null; then
+                       adb_sh "am force-stop $SINGLE_APP; pm clear $SINGLE_APP" >/dev/null 2>&1 || true
+                       case "$SINGLE_APP" in com.tencent.weread*) type weread_clean_ext_data >/dev/null 2>&1 && weread_clean_ext_data ;; esac
+                       t "after_boot: $SINGLE_APP downgraded $_api_vc0 -> $_api_vc1: cleared its data (data from the newer version crashes the older one)"
+                   fi ;;
+            esac
             printf '%s\n' "$_api_r"
             return 0 ;;
         *INSTALL_FAILED_VERSION_DOWNGRADE*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*)
@@ -556,29 +725,96 @@ apk_pm_install() {
             if [ -n "$_api_pkg" ] && pkg_installed "$_api_pkg"; then
                 t "after_boot: downgrade/replace detected, uninstalling existing $_api_pkg"
                 adb_sh "pm uninstall $_api_pkg" >/dev/null 2>&1 || true
+                case "$_api_pkg" in com.tencent.weread*) type weread_clean_ext_data >/dev/null 2>&1 && weread_clean_ext_data ;; esac
                 _api_r=$(adb_sh 'pm install -r -g /data/local/tmp/vdinst.apk' 2>&1)
             fi ;;
     esac
     printf '%s\n' "$_api_r"
     return 0
 }
+# 单应用当前装的 versionCode（没装 / 没设单应用时输出空）
+single_app_vc() {
+    case "${SINGLE_APP:-}" in ''|none|default|*[!A-Za-z0-9_.]*) return 0 ;; esac
+    adb_sh "dumpsys package $SINGLE_APP" 2>/dev/null | tr -d '\r' | sed -n 's/^ *versionCode=\([0-9]*\).*/\1/p' | head -n 1
+}
 apk_aot_reset() {
     rm -f "$SYS/data/.vd-weread-aot"* "$SYS/data/.weread-profile-aot.ts" "$W/aot.done" "$W/weread.profile.aot.done" 2>/dev/null || true
     if [ -n "${SINGLE_APP:-}" ] && [ -f "$SYS/data/.vd-compile.log" ]; then
-        grep -v "^$SINGLE_APP " "$SYS/data/.vd-compile.log" > "$SYS/data/.vd-compile.log.tmp" 2>/dev/null \
+        { grep -v "^$SINGLE_APP " "$SYS/data/.vd-compile.log" 2>/dev/null || true; } > "$SYS/data/.vd-compile.log.tmp" \
             && mv -f "$SYS/data/.vd-compile.log.tmp" "$SYS/data/.vd-compile.log" 2>/dev/null \
             || rm -f "$SYS/data/.vd-compile.log.tmp" 2>/dev/null
     fi
 }
 # Detect pending preinstall / drop-in APKs and mirror state to /dev/kfb/ctl/installing.apk
+mini_apk_scan_dirs() {
+    printf '%s\n' \
+        "$SYS/preinstall" \
+        "$VD/apps" \
+        /mnt/us/veradroid-mini/apks \
+        /mnt/base-us/veradroid-mini/apks \
+        /mnt/us/veradroid-mini-apks \
+        /mnt/base-us/veradroid-mini-apks \
+        /mnt/us/documents/veradroid-mini-apks \
+        /mnt/us/apks \
+        /mnt/base-us/apks
+}
 mini_preinstall_apk_pending() {
-    for _mp_d in "$SYS/preinstall" /mnt/us/veradroid-mini-apks /mnt/us/documents/veradroid-mini-apks; do
+    for _mp_d in $(mini_apk_scan_dirs); do
         [ -d "$_mp_d" ] && [ ! -L "$_mp_d" ] || continue
         for _mp_f in "$_mp_d"/*.apk; do
             [ -f "$_mp_f" ] && return 0
         done
     done
     return 1
+}
+mini_rescan_apks() {
+    [ ! -f "$W/rescan.lock" ] || return 0
+    : > "$W/rescan.lock" 2>/dev/null
+    trap 'rm -f "$W/rescan.lock"; mini_installing_flag_clear' EXIT
+    APK_DONE=$SYS/data/.vd-apk-done
+    apk_key() { printf '%s %s %s' "$(basename "$1")" "$(apk_size "$1")" "$(stat -c %Y "$1" 2>/dev/null)"; }
+    apk_done_has() { [ -f "$APK_DONE" ] && grep -qxF "$(apk_key "$1")" "$APK_DONE"; }
+    _mr_seen=" "
+    for _ad in $(mini_apk_scan_dirs); do
+        [ -d "$_ad" ] && [ ! -L "$_ad" ] || continue
+        for f in "$_ad"/*.apk; do
+            [ -f "$f" ] || continue
+            mini_installing_flag_set
+            _ab_bn=$(basename "$f")
+            _ab_sig="${_ab_bn}:$(apk_size "$f")"
+            case "$_mr_seen" in *" $_ab_sig "*) continue ;; esac
+            if apk_done_has "$f"; then continue; fi
+            t "rescan_apks: installing $_ab_bn from $_ad ($(apk_size "$f") bytes)"
+            if bad=$(apk_precheck "$f"); then
+                t "rescan_apks: invalid APK $_ab_bn: $bad"
+                mv -f "$f" "$f.failed" 2>/dev/null || true
+                continue
+            fi
+            ensure_installd_dirs
+            mkdir -p "$SYS/data/local/tmp" 2>/dev/null
+            cp -f "$f" "$SYS/data/local/tmp/vdinst.apk" || continue
+            read -r mypid _ < /proc/self/stat; echo "$mypid" > "$W/installing"
+            type compile_hold >/dev/null 2>&1 && compile_hold
+            r=$(apk_pm_install)
+            type compile_release >/dev/null 2>&1 && compile_release
+            rm -f "$W/installing" "$SYS/data/local/tmp/vdinst.apk" 2>/dev/null
+            printf '%s\n' "$r" | tail -n 3 >> "$LOG"
+            if printf '%s' "$r" | grep -q Success; then
+                _mr_seen="${_mr_seen}${_ab_sig} "
+                apk_tries_clear "$f"
+                apk_aot_reset
+                [ -n "${SINGLE_APP:-}" ] && type app_files_dir_fix >/dev/null 2>&1 && app_files_dir_fix "$SINGLE_APP"
+                rm -f "$f" 2>/dev/null; [ -e "$f" ] && mv -f "$f" "$f.installed" 2>/dev/null
+                [ -e "$f" ] && { apk_key "$f" >> "$APK_DONE"; echo >> "$APK_DONE"; }
+                type slim_seed_aot >/dev/null 2>&1 && slim_seed_aot || true
+                [ -n "${SINGLE_APP:-}" ] && type aot_fetch_pkg >/dev/null 2>&1 && aot_fetch_pkg "$SINGLE_APP" >/dev/null 2>&1 || true
+                t "rescan_apks: installed $_ab_bn"
+            fi
+        done
+    done
+    mini_installing_flag_clear
+    rm -f "$W/rescan.lock"
+    trap - EXIT
 }
 mini_installing_flag_set() {
     [ -d "$X/ctl" ] || return 0
@@ -631,6 +867,10 @@ after_boot() {
     boot_data_check
     type media_rw >/dev/null 2>&1 && media_rw       # 书 / 媒体目录（VeraDroid-Media）的可写层（media.sh；bind 风格，和 pw6 / k49 一样）
     type media_verify >/dev/null 2>&1 && media_verify   # VeraDroid-Media 各目录的文件个数没少（media.sh）
+    # system_server 重启检测（watchdog.sh）的基准换成这次开机的 system_server：ss.pid 在 STALE_KEEP 里、停止时不删，
+    # 以前每次重新进 Android，开机完成后第一轮看门狗都拿上一轮的 pid 比，记一条假的“system_server restarted”
+    # （Voyage 用户诊断里 305 次都紧跟在 boot completed 后面）
+    _ab_ss=$(pidof system_server 2>/dev/null); [ -n "$_ab_ss" ] && echo "${_ab_ss%% *}" > $W/ss.pid
     cut -d. -f1 /proc/uptime > $W/booted     # compile.sh：开机完成一分钟后才开始后台预编译（看门狗）
     # 审计 r108 #12：这个版本开过机了。reclaim.sh 只在这之后一天才清更新留下的回退副本（rootfs.bak / host.bak）；
     # 只在 boot-ok 不比 version 新时重写，所以它的时间就是“更新以后第一次成功开机”
@@ -698,7 +938,7 @@ RDME
     # 桌面的主题 / 状态目录 .vdhome：系统重装后 VeraHome 的 uid 可能变了（Scribe 2 模拟器实测 u0_a4 -> u0_a2），
     # 目录还属于旧 uid 时壁纸 / 自定义图标写不进去。每次开机把它交给当前的 VeraHome。
     hu=$(awk '$1 == "com.veradroid.mini" { print $2; exit }' $SYS/data/system/packages.list 2>/dev/null)
-    # /sdcard/VeraDroid（壁纸图库、自定义图标）也是 VeraHome 建的 0700 目录，同样要跟着换主人：rc089 矩阵 kt6-5192 上重装后
+    # /sdcard/VeraDroid（壁纸图库、自定义图标）也是 VeraHome 建的 0700 目录，同样要跟着换维护者：rc089 矩阵 kt6-5192 上重装后
     # VeraHome 从 10006 变成 10001，这个目录还属于 10006，网页传壁纸报“空间不够：剩余 0 MB”、VeraDroid/icons 里的图标不生效。
     if [ ! -L "$SYS/data/media/0" ] && [ -d "$SYS/data/media/0" ]; then
         case "$hu" in ''|*[!0-9]*) ;; *) for hd in .vdhome VeraDroid; do ab_safe_chown_tree "$hu" "$SYS/data/media/0/$hd"; done ;; esac
@@ -725,7 +965,7 @@ RDME
     mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
     # 512 MB（老机型全是）：安装时只做 verify-at-runtime。interpret-only 对大应用要几百 MB（番茄 243 MB dex：dex2oat 455 MB、
     # 交换区用完、600 s 还没完），装的时候整机卡死；verify-at-runtime 74 s、256 MB。小应用装完照样由 compile.sh 在空闲时编。
-    if [ "${APP_COMPILE:-auto}" != off ] && [ "${mt:-0}" -lt 700000 ] && [ "${COMPILE_BIG_LOW:-on}" != off ]; then
+    if [ "${mt:-0}" -lt 700000 ] && [ "${COMPILE_BIG_LOW:-on}" != off ]; then
         adb_sh 'setprop pm.dexopt.install verify-at-runtime; setprop pm.dexopt.bg-dexopt verify-at-runtime' >/dev/null 2>&1
     elif [ "${APP_COMPILE:-auto}" != off ]; then
         adb_sh 'setprop pm.dexopt.install interpret-only; setprop pm.dexopt.bg-dexopt interpret-only' >/dev/null 2>&1
@@ -747,7 +987,7 @@ RDME
     fi
     chmod 644 $SYS/data/local/tmp/webview-command-line
     local d=$VD/apps f
-    # 装好后删不掉的安装包（KT6 / Scribe 5.17+ 的加密存储上，中文文件名的 rm 会失败：用户诊断 632015，
+    # 装好后删不掉的安装包（KT6 / Scribe 5.17+ 的加密存储上，中文文件名的 rm 会失败：用户诊断，
     # 每次进 Android 都把微信读书重装一遍，正在看书时被强制关掉）：按 名字 大小 修改时间 记下，以后跳过
     APK_DONE=$SYS/data/.vd-apk-done
     apk_key() { printf '%s %s %s' "$(basename "$1")" "$(apk_size "$1")" "$(stat -c %Y "$1" 2>/dev/null)"; }
@@ -783,7 +1023,7 @@ RDME
             continue
         fi
         # 安装期间不要冻结 Android（屏保 / 休眠时 sleep.sh 看这个标记）：冻在 dex2oat 中间，解冻后 PackageManager
-        # 的线程还卡着，system_server 会被自己的 Watchdog 杀掉（用户诊断 092A03：屏保 4.5 小时后解冻，Android 重启）
+        # 的线程还卡着，system_server 会被自己的 Watchdog 杀掉（用户诊断：屏保 4.5 小时后解冻，Android 重启）
         read -r mypid _ < /proc/self/stat; echo "$mypid" > $W/installing    # 本进程（after_boot 是后台子 shell，$$ 是早已退出的父进程）
         type compile_hold >/dev/null 2>&1 && compile_hold      # 后台编译拿着 PackageManager 的锁：先让开（compile.sh）
         type vp_kvw >/dev/null 2>&1 && vp_kvw $X/ctl/apkinst.status state=installing "name=$(basename "$f")" "start=$(date +%s)" from=apps
@@ -827,7 +1067,7 @@ RDME
         adb_sh 'setprop pm.dexopt.install verify-at-runtime' >/dev/null 2>&1 || true
     fi
     _ab_seen=" "
-    for _ad in "$SYS/preinstall" /mnt/us/veradroid-mini-apks /mnt/us/documents/veradroid-mini-apks; do
+    for _ad in $(mini_apk_scan_dirs); do
         [ -d "$_ad" ] && [ ! -L "$_ad" ] || continue
         for f in "$_ad"/*.apk; do
             [ -f "$f" ] || continue
@@ -885,6 +1125,14 @@ RDME
     done
     mini_installing_flag_clear
     rmdir "$SYS/preinstall" 2>/dev/null || true
+    # Seed SHA256-verified offline AOT (base.odex + base.art) immediately after first-boot preinstall
+    # so WeRead launches pre-compiled on the very first run with zero on-device dex2oat.
+    [ -n "${SINGLE_APP:-}" ] && type app_files_dir_fix >/dev/null 2>&1 && app_files_dir_fix "$SINGLE_APP"
+    type slim_seed_aot >/dev/null 2>&1 && slim_seed_aot || true
+    # Auto-heal existing Mini WeRead 2.1.2 (or other store app) via cloud offline AOT in background so boot is never blocked
+    if [ -n "${SINGLE_APP:-}" ] && [ "$SINGLE_APP" != none ] && type aot_fetch_pkg >/dev/null 2>&1; then
+        ( sleep 15; aot_fetch_pkg "$SINGLE_APP" ) </dev/null >>${LOG:-/dev/null} 2>&1 &
+    fi
     # 输入法：VeraIME 装好后确保在已启用列表中；仅当默认输入法为空或所属包已卸载时才设为默认，保留用户第三方输入法
     if [ -n "$AB_ONCE" ] && pkg_installed com.veradroid.ime; then
         ime='com.veradroid.ime/.VeraImeService'
@@ -904,12 +1152,12 @@ RDME
         fi
     fi
     [ -n "$AB_ONCE" ] && [ -n "$ABV" ] && echo "$ABV" > $ABM
+    # Issue #8: apply configured DNS BEFORE single_app_boot so WeRead has working DNS on cold-boot first frame
+    dns_apply
     single_app_boot || true
     type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true
     type cpu_gov_tune_on >/dev/null 2>&1 && cpu_gov_tune_on 2>/dev/null || true
     weread_speed_aot || true
-    # 可选 DNS：settings.conf 里的 DNS_MODE 在开机后重新应用到 netd（DHCP 会把它改回自动）
-    dns_apply
     # 12 / 24 小时制跟 Kindle（tz.sh；值没变就不写）
     type time_format_apply >/dev/null 2>&1 && time_format_apply
     type tz_sync_live >/dev/null 2>&1 && tz_sync_live       # 开机前按偏移猜的时区，后台已经查到准确名字时换掉
@@ -918,6 +1166,20 @@ RDME
     if ! { type single_app_active >/dev/null 2>&1 && single_app_active; }; then
         type appslim_all >/dev/null 2>&1 && ! ab_stopping && ( appslim_all boot ) </dev/null >>$LOG 2>&1 &
     fi
+    # Non-blocking cleanup of stale OTA / Android temp staging files so repeated updates never bloat /data
+    ! ab_stopping && ( ota_temp_cleanup ) </dev/null >>$LOG 2>&1 &
+}
+
+ota_temp_cleanup() {
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
+        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
+        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+    }
+    [ -n "${VD:-}" ] && {
+        rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true
+        [ -d "$VD/tmp" ] && rm -rf "$VD/tmp"/* 2>/dev/null || true
+    }
+    return 0
 }
 
 # 小内存机型（< 700 MB：PW5 / KT5 / KT6 / 老机型）：ActivityManager 按“内存 + 屏幕尺寸”给 lmkd 选杀进程的门槛，

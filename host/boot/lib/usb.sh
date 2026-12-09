@@ -70,6 +70,8 @@ usb_watch() {
         uw_t0=$(cut -d. -f1 /proc/uptime 2>/dev/null)
         uw_ev=$(lipc-wait-event -s 600 com.lab126.hal usbPlugIn,usbPlugOut </dev/null 2>/dev/null) || uw_ev=
         kill -0 "$me" 2>/dev/null || return 0
+        # 插拔时间给屏保轮询用：插拔后 60 秒内 powerd 的 lipc 超时不算“卡死”（sleep.sh sleep_usb_recent）
+        case "$uw_ev" in usbPlug*) cut -d. -f1 /proc/uptime > $W/usb.evt 2>/dev/null ;; esac
         case "$uw_ev" in
         usbPlugIn*) usb_ask_cancel; ( usb_ask ) </dev/null & echo $! > $W/usb.ask.pid ;;
         usbPlugOut*) usb_gone ;;

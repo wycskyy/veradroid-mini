@@ -1,0 +1,2 @@
+binder.ko / zram.ko for PW2 firmware 5.4.x (3.0.35 without PREEMPT: vermagic 3.0.35-lab126 mod_unload ARMv7 p2v8).
+Amazon 5.16.2.1.1 linux-3.0.35 tree + the device config (PW2 5.4.5.1); fieldcmp.py: offsets binder uses equal the device kernel. No emulator.

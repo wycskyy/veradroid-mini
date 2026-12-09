@@ -123,7 +123,7 @@ bw_diag() { # 最后进度% 原因 最后事件 已用秒 没进展秒
         echo "-- boot events"
         vd_timeout $bd_t1 $(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -b events -d 2>/dev/null | grep boot_progress' 2>/dev/null | tail -n 20
         echo "-- logcat: PackageManager / dexopt / installd / dex2oat / art / system_server (last 150)"
-        vd_timeout $bd_t2 $(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -d -v time -t 600 PackageManager:V PackageManager.DexOptimizer:V installd:V dex2oat:V art:W SystemServer:V *:S 2>/dev/null' 2>/dev/null | tail -n 150
+        vd_timeout $bd_t2 $(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -d -v time -t 600 PackageManager:V PackageManager.DexOptimizer:V installd:V dex2oat:V art:W SystemServer:V AndroidRuntime:E *:S 2>/dev/null' 2>/dev/null | tail -n 150
         echo "-- vdmemd log (last 20)"; tail -n 20 $W/vdmemd.log 2>/dev/null
         echo "-- host log (last 40)"; tail -n 40 $LOG 2>/dev/null
     } 2>&1 | head -c 98304 > $bd_f 2>/dev/null
@@ -181,7 +181,10 @@ boot_watch() {
     bw_t0=$(bw_now); bw_lastprog=; bw_pev=; bw_psamp=0; bw_pcpu=0; bw_pdc=; bw_pdx=
     while [ $n -lt 100000 ]; do
         n=$((n + 1))
-        kill -0 "$P" 2>/dev/null || break
+        if ! alive $W/pid || ! kill -0 "$P" 2>/dev/null; then
+            t "boot watch: container init gone at ${last}% (after ${n} checks), aborting immediately"
+            break
+        fi
         # tail / sed 在宿主这边做：kindle32 系统镜像的 toybox 没有可用的 tail（PW3 实测 `tail -1` 原样输出全部行），
         # 结果 ev 永远是第一条事件（preload_start），进度卡在 28–34%
         out=$(vd_timeout 30 $(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"' 2>/dev/null)

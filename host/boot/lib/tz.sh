@@ -83,9 +83,16 @@ tz_from_offset() { # +0530
         +0430) echo Asia/Kabul ;; +0330) echo Asia/Tehran ;; +0930) echo Australia/Darwin ;;
         +1030) echo Australia/Adelaide ;; +0845) echo Australia/Eucla ;; +1245|+1345) echo Pacific/Chatham ;;
         -0330) echo America/St_Johns ;; -0230) echo America/St_Johns ;; -0930) echo Pacific/Marquesas ;;
-        [+-][0-9][0-9]00)
-            sg=${1%${1#?}}; hh=${1#?}; hh=${hh%??}; hh=${hh#0}; [ -n "$hh" ] || hh=0
+        [+-][0-9][0-9][0-9][0-9])
+            sg=${1%${1#?}}; hm=${1#?}; hh=${hm%??}; mm=${hm#??}
+            hh=${hh#0}; [ -n "$hh" ] || hh=0
+            mm=${mm#0}; [ -n "$mm" ] || mm=0
+            if [ "$mm" -ge 55 ]; then hh=$((hh + 1)); mm=0
+            elif [ "$mm" -le 5 ]; then mm=0
+            else return 1; fi
             [ "$hh" = 0 ] && { echo Etc/UTC; return 0; }
+            [ "$hh" -gt 14 ] && return 1
+            [ "$sg" = "+" ] && [ "$hh" = 8 ] && { echo Asia/Shanghai; return 0; }
             [ "$sg" = "+" ] && echo "Etc/GMT-$hh" || echo "Etc/GMT+$hh" ;;
         *) return 1 ;;
     esac
@@ -125,11 +132,41 @@ tz_search_android() { # rule
 }
 # Kindle 现在的时区 -> Android 时区名。$1=search：表里没有的规则当场扫 tzdata（模拟器上约 30 秒，所以只在后台做，
 # 结果缓存在 $SYS/tzcache；开机路径上先按偏移，扫完后 tz_sync_live 再改成准确的名字）
-# 真机（PW6 5.19.5，.23）上 tzVar 里是时区名本身（KINDLE_TZ=Asia/Tokyo），时区文件是没有 POSIX 规则的 TZif v1：
+# 真机（PW6 5.19.5，测试机）上 tzVar 里是时区名本身（KINDLE_TZ=Asia/Tokyo），时区文件是没有 POSIX 规则的 TZif v1：
 # 有地区名就直接用（模拟器上这里只有 GMT 偏移，那时继续走下面的规则 / 偏移）。
 tz_kindle_name() {
-    n=$(sed -n 's/^KINDLE_TZ=\([A-Za-z_]*\/[A-Za-z_/+-]*\)$/\1/p' /var/local/system/tzVar 2>/dev/null | head -1)
-    [ -n "$n" ] && tz_known "$n" && echo "$n"
+    raw=$(awk '/^[ \t]*(export[ \t]+)?KINDLE_TZ=/{ sub(/^[ \t]*(export[ \t]+)?KINDLE_TZ=/, ""); print; exit }' /var/local/system/tzVar 2>/dev/null | tr -d "\r'\" \t")
+    [ -n "$raw" ] || return 1
+    case "$raw" in
+        */*)
+            n=$(printf '%s' "$raw" | tr -cd 'A-Za-z0-9_/+-')
+            case "$n" in [A-Za-z0-9_]*/*[A-Za-z0-9_+-]) tz_known "$n" && { echo "$n"; return 0; } ;; esac ;;
+    esac
+    case "$raw" in
+        GMT|UTC|GMT[+-]0|GMT[+-]00|GMT[+-]0:00|GMT[+-]00:00|UTC[+-]0|UTC[+-]00|UTC[+-]0:00|UTC[+-]00:00)
+            _cur_off=$(date +%z 2>/dev/null)
+            case "$_cur_off" in +0000|-0000|'') echo Etc/UTC; return 0 ;; esac
+            return 1 ;;
+        GMT[+-]*|UTC[+-]*)
+            # 若宿主 date +%z 已有非零偏移，直接交由 tz_kindle_rule / tz_from_offset 处理（ISO 符号无歧义：+0800 -> Etc/GMT-8）；
+            # 仅当 /etc/localtime 未设置（+0000）时才解析 tzVar 里的 GMT±N，且 IANA Etc/GMT 符号与 ISO 相反（GMT+8 = 东8区 = Etc/GMT-8）。
+            _cur_off=$(date +%z 2>/dev/null)
+            case "$_cur_off" in +0000|-0000|'') ;; *) return 1 ;; esac
+            _t=${raw#GMT}; _t=${_t#UTC}
+            _sg=${_t%${_t#?}}; _hm=${_t#?}
+            case "$_hm" in
+                *:00) _hm=${_hm%:00} ;;
+                *:*) return 1 ;;
+            esac
+            _hm=${_hm#0}
+            case "$_hm" in
+                [1-9]|1[0-4])
+                    [ "$_sg" = "+" ] && _inv="-" || _inv="+"
+                    n="Etc/GMT${_inv}${_hm}"
+                    tz_known "$n" && { echo "$n"; return 0; } ;;
+            esac ;;
+    esac
+    return 1
 }
 # 用户在 VeraHome 里手动选的时区（TZ_OVERRIDE=Asia,Shanghai；设置值里不能有 /，用 , 代替）。Kindle 没登录 / 没有时区信息时 UTC 的补救。
 tz_override_name() {
@@ -139,9 +176,24 @@ tz_override_name() {
     tz_known "$to" || return 1
     echo "$to"
 }
+# 若 Kindle 未配置时区（/etc/localtime 缺失或为 UTC 且 tzVar 无具体地区/偏移）且系统语言为中文，默认 Asia/Shanghai，避免新机时间差 8/16 小时
+tz_default_fallback() {
+    _tdf_loc=$(cat /var/local/system/locale /mnt/base-us/system/locale 2>/dev/null | tr '\n' ' ')
+    case "$_tdf_loc" in
+        *en_US*|*en_GB*|*ja_JP*|*de_DE*|*fr_FR*|*es_ES*|*it_IT*|*pt_BR*|*ru_RU*|*ko_KR*)
+            echo Etc/UTC ;;
+        *)
+            echo Asia/Shanghai ;;
+    esac
+}
 tz_android_name() {
     z=$(tz_override_name) && [ -n "$z" ] && { echo "$z"; return 0; }
-    z=$(tz_kindle_name) && [ -n "$z" ] && { echo "$z"; return 0; }
+    z=$(tz_kindle_name) && [ -n "$z" ] && {
+        if [ "$z" = Etc/UTC ] && [ ! -e /etc/localtime ] && [ ! -f /var/local/system/tz ]; then
+            tz_default_fallback; return 0
+        fi
+        echo "$z"; return 0
+    }
     rule=$(tz_kindle_rule)
     if [ -n "$rule" ]; then
         z=$(tz_from_rule "$rule") && tz_known "$z" && { echo "$z"; return 0; }
@@ -155,7 +207,13 @@ tz_android_name() {
             touch $W/tz.search
         fi
     fi
-    tz_from_offset "$(date +%z)"
+    z=$(tz_from_offset "$(date +%z)")
+    if [ "$z" = Etc/UTC ] || [ -z "$z" ]; then
+        if [ ! -e /etc/localtime ] && [ ! -f /var/local/system/tz ]; then
+            tz_default_fallback; return 0
+        fi
+    fi
+    echo "$z"
 }
 # 开机前：写 persist.sys.timezone（init 从 /data/property 读）
 tz_prepare() {
@@ -175,8 +233,18 @@ tz_prepare() {
 # 运行中（解冻时）：Kindle 的时区变了就告诉 Android（AlarmManager.setTimeZone，7.1 的事务号 3）
 tz_sync_live() {
     z=$(tz_android_name); [ -n "$z" ] || return 0
-    [ "$z" = "$(cat $W/tz.android 2>/dev/null)" ] && return 0
-    adb_sh_t 20 "service call alarm 3 s16 $z" >/dev/null 2>&1 && { echo "$z" > $W/tz.android; t "timezone changed on the Kindle -> $z"; }
+    cur=$(adb_sh_t 10 'getprop persist.sys.timezone' 2>/dev/null | tr -d '\r\n')
+    [ -n "$cur" ] || cur=$(cat $W/tz.android 2>/dev/null)
+    [ "$z" = "$cur" ] && { echo "$z" > $W/tz.android; return 0; }
+    adb_sh_t 20 "service call alarm 3 s16 $z" >/dev/null 2>&1 || return 1
+    got=$(adb_sh_t 10 'getprop persist.sys.timezone' 2>/dev/null | tr -d '\r\n')
+    if [ "$got" = "$z" ]; then
+        echo "$z" > $W/tz.android
+        t "timezone changed on the Kindle -> $z"
+    else
+        t "timezone sync verify failed: want=$z got=${got:-empty}"
+        return 1
+    fi
 }
 # 12 / 24 小时制：auto 时读 Kindle；开机完成后调用
 time_format_apply() {

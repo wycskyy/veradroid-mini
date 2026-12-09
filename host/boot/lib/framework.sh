@@ -120,9 +120,15 @@ kindle_home() {
     fi
     t "fw: kindle home after $((i * 2))s"
     if [ -f /etc/upstart/kppmainapp.conf ]; then
-        lipc-set-prop com.lab126.appmgrd start "app://com.lab126.KPPMainApp?view=KPP_HOME"
+        [ -n "$NOFW" ] && sleep 2
+        lipc-set-prop com.lab126.appmgrd start "app://com.lab126.KPPMainApp?view=KPP_HOME" 2>/dev/null || true
+        # KPW4 5.18.1 cold-start guard: KPPMainApp may register on LIPC slightly before its home view is painted,
+        # leaving a blank white screen after force-exit. Re-nudge KPP_HOME + full e-ink refresh once after 3s.
+        if [ -n "$NOFW" ]; then
+            ( sleep 3; lipc-set-prop com.lab126.appmgrd start "app://com.lab126.KPPMainApp?view=KPP_HOME" >/dev/null 2>&1 || true; sleep 1; [ -x "$FBINK" ] && "$FBINK" -q -s >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+        fi
     else
-        lipc-set-prop com.lab126.appmgrd start "app://com.lab126.booklet.home"
+        lipc-set-prop com.lab126.appmgrd start "app://com.lab126.booklet.home" 2>/dev/null || true
     fi
 }
 
@@ -142,10 +148,10 @@ fw_wait_screen() {
 framework_paused() { [ -f $FWD/paused ]; }
 
 # 停书库程序（KPPMainApp）。它收到 SIGTERM 后自己有一套退出流程，最后打 "main() returns"；之后只剩 C++ 的析构，
-# 在固件 5.19.5 上其中清理 CurlHandleContainer 时经常段错误（PW6 .23 的系统日志："main() returns" → 0.4 秒后
+# 在固件 5.19.5 上其中清理 CurlHandleContainer 时经常段错误（PW6 测试机 的系统日志："main() returns" → 0.4 秒后
 # "Cleaning up CurlHandleContainer" → stackdumpd "received Segmentation fault"）：stackdumpd 收集堆栈、写 core，dmcc 再打出
 # 约 3.6 MB 的 KPPMainAppV2_*_crash_*.tgz / .txt 放进书库；进程要等收集完才退出，停它要 4–6.4 秒（不崩时 0.7 秒）。
-# 不是我们停得不对（pillow / awesome 当时都还正常），是它自己退出路径上的错；5.20.2（.18）上 3.6 秒正常退出。
+# 不是我们停得不对（pillow / awesome 当时都还正常），是它自己退出路径上的错；5.20.2（测试机）上 3.6 秒正常退出。
 # 老机型同样：PW3 5.16.2 模拟器 "main() returns" 之后 SIGABRT，stackdumpd + dmcc 花约 19 秒写 KPPMainAppV2_*_crash_*（正赶上 Android 开机抢 CPU）；
 # PW4 5.18.1 打这一行后正常退出。5.16 以前的固件（PW2 5.12、Voyage 5.13）没有 KPPMainApp，不走这里。
 # 所以：照常 `stop kppmainapp`（upstart 记下“要停”，不会 respawn），盯着系统日志，它的 "main() returns" 一出现
@@ -286,7 +292,7 @@ fw_clear_restart_counters() {
 }
 
 # Kindle 自己的崩溃记录（*_crash_*.tgz / .txt / .mbp1，每份约 3.6 MB）会写进书库 documents：VeraDroid 停 / 恢复 Kindle 界面时
-# 书库程序等系统进程偶尔被当成挂死（.23 真机：从 11-13 到 11-15 攒了 40 份 KPPMainAppV2_*）。它们不是用户的书，却占空间、出现在书库里。
+# 书库程序等系统进程偶尔被当成挂死（测试机 真机：从 11-13 到 11-15 攒了 40 份 KPPMainAppV2_*）。它们不是用户的书，却占空间、出现在书库里。
 # 回到 Kindle 时挪到 veradroid/kindle-crash/（只留最近 6 份），连同索引服务给它们建的 .sdr 目录。
 # 只认 Kindle 自己的命名：<进程>_<pid>_<版本>_crash_<月>_<日>_<时.分.秒>_<年>.<tgz|txt|mbp1>
 # （例：KPPMainAppV2_25595_058-juno_1905_sangria_bellatrix4-479431_crash_Nov_15_19.22.27_2026.tgz）。
@@ -313,7 +319,30 @@ fw_tidy_crash() {
     return 0
 }
 
+# 书架 / KUAL 的「排障」优先跑本地那份 VeraDroid-Mini-Repair.sh（用户以前手动放的，可能很旧）。
+# 在线更新会带来 boot/repair/ 里的新版：本地已有的副本版本号（# VD_REPAIR_REV=）比它旧就换掉；不新建书架条目，只往 $VD/entries 补一份给 KUAL 用。
+repair_entry_sync() {
+    _rs="$VD/boot/repair/VeraDroid-Mini-Repair.sh"
+    [ -f "$_rs" ] || return 0
+    _rv=$(sed -n 's/^# VD_REPAIR_REV=\([0-9]\{1,12\}\).*/\1/p' "$_rs" 2>/dev/null | head -n 1)
+    [ -n "$_rv" ] || return 0
+    for _rd in "$VD/entries" /mnt/us/documents /mnt/base-us/documents; do
+        _rf="$_rd/VeraDroid-Mini-Repair.sh"
+        if [ ! -f "$_rf" ]; then
+            [ "$_rd" = "$VD/entries" ] || continue
+            mkdir -p "$_rd" 2>/dev/null || continue
+        fi
+        _lv=$(sed -n 's/^# VD_REPAIR_REV=\([0-9]\{1,12\}\).*/\1/p' "$_rf" 2>/dev/null | head -n 1)
+        [ "${_lv:-0}" -ge "$_rv" ] 2>/dev/null && continue
+        cp -f "$_rs" "$_rf.tmp.$$" 2>/dev/null && sh -n "$_rf.tmp.$$" 2>/dev/null && chmod 755 "$_rf.tmp.$$" 2>/dev/null \
+            && mv -f "$_rf.tmp.$$" "$_rf" 2>/dev/null && t "repair: refreshed $_rf (rev ${_lv:-none} -> $_rv)"
+        rm -f "$_rf.tmp.$$" 2>/dev/null
+    done
+    return 0
+}
+
 launcher_ensure() {
+    repair_entry_sync 2>/dev/null || true
     # Guard both /mnt/base-us/documents (ext4) and /mnt/us/documents (FUSE) so returning from sleep never loses the library entry
     for _ldir in /mnt/base-us/documents /mnt/us/documents; do
         [ -d "$_ldir" ] || continue
@@ -355,7 +384,7 @@ launcher_ensure() {
 
 # Kindle 自己的 /etc/upstart/chroot.conf（浏览器用的 chroot）每次 framework_ready 都把 /lib、/proc、/dev、/usr/bin/chromium、
 # /usr/lib 等重新绑到 /var/tmp/chroot 下面，可它的 chroot_umount 并不卸这几项：框架每重启一次就多叠一层。
-# KINDLE_UI=stop（legacy 512 MB 机型的默认）每次回 Kindle 都重启框架：PW5 模拟器 9 次后每项叠了 10 层，.23 上 75 层、/proc/mounts 570 行。
+# KINDLE_UI=stop（legacy 512 MB 机型的默认）每次回 Kindle 都重启框架：PW5 模拟器 9 次后每项叠了 10 层，测试机 上 75 层、/proc/mounts 570 行。
 # 框架回来后把多出来的层去掉，只留一层。只动下面没有别的挂载的那几项（/usr/lib 上还压着 pango / locale 的绑定，层次关系
 # 说不清，不碰）。
 fw_chroot_dedupe() {

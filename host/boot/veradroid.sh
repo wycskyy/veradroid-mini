@@ -22,13 +22,14 @@ esac
 umask 022
 VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 . "$VD/boot/lib/common.sh"
-for m in settings memory memkeep appslim slim props freeze kmod framework container input network sleep status cmd watchdog afterboot splash bootwatch diagboot mini-diag mini-update compile energy tz tester bgnice; do . "$VD/boot/lib/$m.sh"; done
+for m in settings squashfs memory memkeep appslim slim props freeze idle kmod framework container input network sleep status cmd watchdog afterboot splash bootwatch diagboot mini-diag mini-update compile energy tz tester bgnice; do . "$VD/boot/lib/$m.sh"; done
+[ -f "$VD/boot/lib/host_trim.sh" ] && . "$VD/boot/lib/host_trim.sh"
 mkdir -p $SYS $W
 # 上次停在某个应用时留下的“当前应用显示参数”不带进这一次（开机时前台是桌面；appprof.sh）。
 # 解冻（Android 冻着、还活着）时不删：显示桥一直在跑，手里还是那个应用的参数（比如微信读书的 KFB_MODE=1 / FLASH=6）。以前这里删了，
 # 解冻后打开桌面时 appprof_fg 比较“新 = 全局、旧 = 空”判成“same as before”，不发 SET，桌面就一直用那个应用的刷新参数。
 # 冷启动在下面另外删（同 pw6 / k49 的 3153aa9）。
-_p=$(cat $W/pid 2>/dev/null); if ! { [ -f $W/frozen ] && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; }; then rm -f $SYS/settings.app $W/appprof.pkg; fi
+_p=$(cat $W/pid 2>/dev/null); if ! { [ -f $W/frozen ] && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; }; then rm -f $SYS/settings.app $W/appprof.pkg $W/single_app.started $W/single_app.restarts $W/single_app.restarts.tmp; fi
 settings_load
 
 # 第二阶段：在新命名空间里
@@ -65,7 +66,7 @@ fi
 
 # Kindle 正在关机 / 重启（/etc/upstart/shutdown.conf 第一步写 /tmp/shutdown_in_progress）：这时不能再启动——会把系统盘重新挂到
 # /mnt/base-us 上，Kindle 卸不掉用户存储，关机卡住；而且关机钩子（vdshutwatch）一启动就看到这个标记，立刻用 --shutdown 把刚起来的
-# Android 停掉，并且不恢复 Kindle 界面（volumd / awesome 一直停着，屏幕不动、USB 也不通，只能强制重启。用户诊断 632015 里
+# Android 停掉，并且不恢复 Kindle 界面（volumd / awesome 一直停着，屏幕不动、USB 也不通，只能强制重启。用户诊断 里
 # "started" 之后 0.3 秒 stop.sh 被一个已经退出的父进程调用、之后再点启动没有任何反应，和这条路径吻合，但没法确证）。标记在、关机任务却没在跑 = 残留的标记：照常启动，但不挂关机钩子。
 kindle_shutting_down() {
     [ -e /tmp/shutdown_in_progress ] || return 1
@@ -141,9 +142,21 @@ keepawake_heal() {
     lipc-set-prop -i com.lab126.powerd preventScreenSaver "$kh_v" >/dev/null 2>&1 && rm -f $kh_f && t "restored preventScreenSaver=$kh_v left by an installer that was killed"
 }
 keepawake_heal 2>/dev/null
-# 电源键进不了屏保的另一种情况：preventScreenSaver 是 1，又不是安装器留下的（没有 keepawake.orig）——诊断包的 SSH 防休眠、
-# 别的扩展或手动设的。不替用户改，只在日志里留一句，诊断时一眼能看到（Oasis 2 用户：“VeraDroid 里按电源键没反应”）
-[ "$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null)" = 1 ] && t "note: powerd preventScreenSaver=1 at start: the power button will not put the Kindle to sleep until it is 0$([ -f /var/tmp/veradroid-mini-ssh/keep-awake ] && echo ' (set by the SSH diagnostic package)')"
+# 自愈旧版本/异常退出残留的 disableInterfaces.wifi=(1)，避免 KPW3/KO3 一直连不上 Wi-Fi
+[ "$(wifi_dis wifi 2>/dev/null)" = 1 ] && wifi_restore_iface 2>/dev/null && t "wifi: cleared stale disableInterfaces.wifi=1 at start"
+# 旧版本留下的 wifid enable=0（会跨重启保留，原系统打不开 Wi-Fi）：启动时交还
+wifi_wifid_heal 2>/dev/null || true
+# 电源键进不了屏保的另一种情况：preventScreenSaver 是 1（例如旧安装器未写 keepawake.orig 就被中断或未带 -i 恢复失败，KV 0.4.26 反馈：电源键不能锁屏但磁吸盖可锁）：
+# 只要不是 SSH 调试防休眠（/var/tmp/veradroid-mini-ssh/keep-awake），启动时自动恢复为 0，确保电源键立即可锁屏。
+if [ "$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null)" = 1 ]; then
+    if [ -f /var/tmp/veradroid-mini-ssh/keep-awake ]; then
+        t "note: powerd preventScreenSaver=1 at start (kept: SSH diagnostic keep-awake active)"
+    else
+        lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 \
+            || lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
+        t "sleep: cleared stale powerd preventScreenSaver=1 -> 0 at start so power button can lock screen"
+    fi
+fi
 
 # 把输出接回系统盘上的日志（之前为了让 stop.sh 能卸载系统盘挪到了 /tmp）。系统盘没挂上时不接：exec 重定向失败会让整个脚本退出，
 # 也不要在镜像下面的裸目录里建一个日志文件。
@@ -171,6 +184,7 @@ start_helpers() {
             echo $! > "$W/vdmemd.pid"
         fi
     fi
+    [ -f "$VD/boot/lib/vdd.sh" ] && . "$VD/boot/lib/vdd.sh" && vdd_start
     # 关机钩子：Kindle 关机 / 重启时先停 Android、卸载系统盘，否则 /mnt/base-us 卸不掉（EBUSY），用户存储会脏。
     # 冻结期间也要留着（do_exit 不杀它）。cwd 设成 /、输出写 tmpfs：自己绝不能占着 /mnt/base-us 或系统盘。
     swp=$(cat $W/shutw.pid 2>/dev/null)   # busybox: kill -0 "" 也返回 0，空 pid 要单独判断
@@ -185,6 +199,31 @@ start_helpers() {
     host_oom_protect      # watchdog.sh：宿主进程不让 lowmemorykiller 挑中
 }
 
+
+# 完整版与 Mini 共存保护（社区 KPW6 反馈：重启后先开完整版再退回 Kindle 冻结在内存，再开 Mini 卡 12%）：
+# 两者共用 /dev/vndbinder（只能有一个 servicemanager）、uinput、epd 和 zram。启动或解冻 Mini 前若完整版仍活着/冻着，先干净停掉完整版。
+peer_edition_stop() {
+    _pw=/dev/shm/veradroid
+    _pvd=/mnt/base-us/veradroid
+    _psp=$(cat /tmp/veradroid-stop.pid 2>/dev/null)
+    _pi=0
+    while [ -n "$_psp" ] && kill -0 "$_psp" 2>/dev/null && grep -q stop /proc/$_psp/cmdline 2>/dev/null; do
+        [ $_pi -eq 0 ] && t "coexist: waiting for full VeraDroid stop.sh (pid $_psp)"
+        _pi=$((_pi + 1)); [ $_pi -gt 60 ] && break
+        sleep 1
+    done
+    _pp=$(cat "$_pw/pid" 2>/dev/null)
+    if { [ -n "$_pp" ] && kill -0 "$_pp" 2>/dev/null; } || [ -f "$_pw/frozen" ] || [ -d "$_pw/starting" ]; then
+        t "coexist: full VeraDroid is active/frozen (pid ${_pp:-none}): stopping it before starting Mini"
+        splash "正在关闭完整版 VeraDroid，切换到 Mini…" 36 || eips 1 2 "Stopping full VeraDroid before starting Mini..." >/dev/null 2>&1
+        if [ -f "$_pvd/boot/stop.sh" ]; then
+            VD="$_pvd" VD_STOP_REASON="switch-to-mini" sh "$_pvd/boot/stop.sh" >/dev/null 2>&1
+        elif [ -n "$_pp" ]; then
+            kill -9 "$_pp" 2>/dev/null
+        fi
+    fi
+}
+peer_edition_stop
 
 P=$(cat $W/pid 2>/dev/null)
 # 社区（KPW6 KUAL 越狱）：“不时出 bug 之后点启动就进不去系统，只能用更新脚本进”。更新脚本能进是因为它先完整 stop.sh、再冷启动；
@@ -247,6 +286,11 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         trap 'rm -f $W/thawing/pid; rmdir $W/thawing 2>/dev/null' EXIT
         t "thaw requested"
         framework_stop
+        # Kindle OS 自动旋转（如 Scribe/KO3）可能把 fb0/rotate 翻到 2：解冻回 Android 前归零，防止显示与触摸 180° 倒置
+        if [ -w /sys/class/graphics/fb0/rotate ] && [ "$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')" = "2" ]; then
+            echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null && t "thaw: reset fb0/rotate 2 -> 0"
+        fi
+        type host_amazon_pause >/dev/null 2>&1 && host_amazon_pause || true
         # Kindle 画面停着的时候先给个提示，避免看起来像卡死
         splash "正在恢复" 40
         # 冻结期间积压的触摸丢掉；解冻后让容器整屏重画
@@ -256,7 +300,12 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         # 显示桥 / 触摸前端每次开机最多自动重启 3 次（watchdog.sh）：开着几天的 Android 用完了次数，屏幕就永远停住。解冻时重新计数，
         # 显示桥没了马上拉起来（不等看门狗的下一轮）
         rm -f $W/epd.restarts $W/input.restarts
-        [ -x "$VD/bin/veradroid-epd" ] && ! alive $W/epd.pid && { t "thaw: display bridge was gone, starting it"; display_start; }
+        [ -x "$VD/bin/veradroid-epd" ] && ! alive $W/epd.pid && { t "thaw: display bridge was gone, starting it"; display_start
+_epd_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+if [ "${CPU_CORES:-1}" -gt 1 ] 2>/dev/null && [ "${_epd_mt:-0}" -ge 650000 ] 2>/dev/null && [ -f "$W/epd.pid" ] && command -v chrt >/dev/null 2>&1; then
+    _epd_p=$(cat "$W/epd.pid" 2>/dev/null)
+    [ -n "$_epd_p" ] && chrt -f -p 25 "$_epd_p" >/dev/null 2>&1 && t "[rt] veradroid-epd (pid $_epd_p) set to SCHED_FIFO 25" || true
+fi; }
         type lock_reset_check >/dev/null 2>&1 && { lock_reset_check; lock_request; }
         rm -f $W/frozen
         ( sleep 1; rm -f $X/ctl/sleep; epd_send REDRAW ) &
@@ -265,7 +314,16 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         # 冻结期间 Kindle 上改了时区 / 12、24 小时制：告诉 Android（tz.sh，没变就什么都不做）
         ( sleep 3; tz_sync_live; time_format_apply ) </dev/null >>$LOG 2>&1 &
         type net_heal_kick >/dev/null 2>&1 && net_heal_kick thaw   # 冻着的时候 Kindle 的网络可能变了（network.sh）
+        # 从默认入口（home）恢复：默认留在冻结前的界面，不再把人带回桌面（#96）；THAW_HOME=1 时照旧回桌面
+        if [ "$APP" = home ] && [ "${THAW_HOME:-0}" != 1 ]; then
+            THAW_STAY=1; _thp=$(cat $W/appprof.pkg 2>/dev/null)
+            [ -n "$_thp" ] && type appprof_fg >/dev/null 2>&1 && appprof_fg "$_thp"
+            t "thaw: staying in ${_thp:-the app that was in front} (THAW_HOME=0)"
+        fi
         t "thawed"
+        # 插电空闲自动息屏（sleep_charge_idle_tick）的计时从这里重新算：以前只在屏保唤醒时写，从 Kindle 回来（在 Kindle 里看书超过
+        # 空闲时长）20 秒内就被模拟电源键息屏（2026-12-07 审计）
+        date +%s > "$W/wake.t" 2>/dev/null || true
     fi
     # Android 活着、没冻结，Kindle 界面却没有暂停（$FWD/paused 不在）：只可能是上一次退出 / 启动互相踩了（旧版本里 stop.sh 还没跑完
     # 就又点了启动），Android 在 Kindle 界面后面空转，显示通道多半已经被清掉。以前这里只是 open_app 然后退出——屏幕上什么都不发生，
@@ -278,7 +336,7 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         storage_mount; log_reopen
         t "restart after inconsistent state: stopped, starting again"
     else
-    open_app
+    [ -n "$THAW_STAY" ] || open_app
     vd_slog "android already running (pid $P): opened $APP"
     exit 0
     fi
@@ -332,13 +390,58 @@ done
 sh $VD/boot/stop.sh --stale >/dev/null 2>&1
 rm -f $SYS/settings.app $W/appprof.pkg      # 上次运行时某个应用的显示参数：冷启动从桌面开始
 storage_mount || { vd_notice "VeraDroid：系统盘还被上次运行占用，没能启动。请长按电源键重启 Kindle 后再试" "VeraDroid: the system image is still in use by the last run. Restart the Kindle (hold power), then try again"; exit 1; }
+type sqsh_mount >/dev/null 2>&1 && sqsh_mount
 settings_load
+# 256MB RAM / 2GB storage pre-check (KPW2 feedback #47): fail cleanly with a readable notice instead of freezing on icon screen
+_pre_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+_pre_df=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}')
+if [ "${_pre_mt:-0}" -gt 0 ] && [ "${_pre_mt:-0}" -lt 350000 ] 2>/dev/null && [ ! -f "$SYS/vdswap.img" ] && [ "${_pre_df:-999}" -lt 280 ] 2>/dev/null; then
+    t "low storage on 256MB device (${_pre_df}MB free, need >=280MB for 256MB swapfile): aborting cleanly"
+    vd_notice "VeraDroid Mini：256MB 机型需要至少 280 MB 剩余空间创建交换文件（当前仅剩 ${_pre_df} MB），请清理空间后重试" "VeraDroid Mini: 256MB Kindle needs >=280MB free for swapfile (only ${_pre_df}MB left)"
+    exit 1
+fi
+# Mini v0.3.0 Parallel Page-Cache Prefetcher: only run on >=650MB RAM devices (PW6/Colorsoft/Scribe);
+# on 512MB Kindles (KPW3/KT5/PW5), prefetching 48MB during cold boot pegs CPU/eMMC and causes zram thrashing.
+if [ -x "$VD/bin/vdprefetch" ]; then
+    _pf_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    if [ "${_pf_mt:-0}" -ge 650000 ] 2>/dev/null; then
+        _pf_mb=112
+        _pf_mlock=0; [ "${_pf_mt:-0}" -ge 900000 ] 2>/dev/null && _pf_mlock=12
+        _pf_old=$(cat $W/vdprefetch.pid 2>/dev/null); [ -n "$_pf_old" ] && kill "$_pf_old" 2>/dev/null; rm -f $W/vdprefetch.pid
+        (
+            _pf_list=""
+            for _pf_f in \
+                "$R/system/lib/libart.so" \
+                "$R/system/framework/arm/boot-framework.oat" \
+                "$R/system/framework/arm/boot.art" \
+                "$R/system/framework/arm/boot.oat" \
+                "$R/system/framework/oat/arm/services.odex" \
+                "$R/system/lib/libandroid_runtime.so" \
+                "$R/system/lib/libskia.so" \
+                "$R/system/lib/libhwui.so" \
+                "$R/system/lib/libsurfaceflinger.so" \
+                "$R/system/lib/libinputflinger.so" \
+                "$SYS"/data/app/"${SINGLE_APP:-com.tencent.weread.eink}"-*/oat/arm*/base.odex \
+                "$SYS"/data/app/"${SINGLE_APP:-com.tencent.weread.eink}"-*/base.apk \
+                "$SYS"/data/app/"${SINGLE_APP:-com.tencent.weread.eink}"-*/lib/arm*/*.so; do
+                [ -f "$_pf_f" ] && _pf_list="$_pf_list $_pf_f"
+            done
+            if [ -n "$_pf_list" ]; then
+                if [ "$_pf_mlock" -gt 0 ]; then
+                    "$VD/bin/vdprefetch" -m "$_pf_mb" -f 48 --mlock-mb "$_pf_mlock" --pidfile "$W/vdprefetch.pid" $_pf_list
+                else
+                    "$VD/bin/vdprefetch" -m "$_pf_mb" -f 48 $_pf_list
+                fi
+            fi
+        ) </dev/null >>"$LOG" 2>&1 &
+    fi
+fi
 if [ "${APP:-home}" = "home" ] && [ -n "${SINGLE_APP:-}" ] && [ "$SINGLE_APP" != "none" ]; then APP=$SINGLE_APP; fi
 # Pre-mount WeRead telemetry/log/code_cache tmpfs BEFORE Android init (2nd+ boot) so zero cold-boot log writes hit slow eMMC
 if [ "${SINGLE_APP:-}" = "com.tencent.weread.eink" ] && [ -d "$SYS/data/data/com.tencent.weread.eink" ] && [ ! -L "$SYS/data/data/com.tencent.weread.eink" ]; then
     _wx_root="$SYS/data/data/com.tencent.weread.eink"
     _wx_mounted=""
-    for _wx_spec in files/xlog:8m files/tlog:2m files/bugly:2m files/beacon:2m files/mars:2m code_cache:2m; do
+    for _wx_spec in files/xlog:8m files/tlog:2m files/bugly:2m files/beacon:2m files/mars:2m; do
         _wx_rel=${_wx_spec%%:*}; _wx_sz=${_wx_spec#*:}
         _wx_d="$_wx_root/$_wx_rel"
         [ -d "$_wx_d" ] && [ ! -L "$_wx_d" ] || continue
@@ -357,12 +460,27 @@ if [ "${SINGLE_APP:-}" = "com.tencent.weread.eink" ] && [ -d "$SYS/data/data/com
     type weread_cache_guard >/dev/null 2>&1 && weread_cache_guard || true
 fi
 type cpu_gov_set >/dev/null 2>&1 && cpu_gov_set performance 2>/dev/null || true
-kmod_load
-[ -d $R ] && [ -e $R/init -o -f $R/.demo ] || { type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true; t "no system image at $R"; vd_notice "VeraDroid：找不到系统文件，请重新运行安装脚本" "VeraDroid: system files missing, run the installer again"; exit 1; }
+# 没有 binder、也没有这个内核的模块：Kindle 界面还没动，直接提示后退出（以前要等 20 多秒容器失败，屏幕上没有任何说明）
+if ! kmod_binder_possible; then
+    type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true
+    t "no binder: kernel $(uname -r) $(uname -v) has none and no module set matches; not starting"
+    vd_notice "VeraDroid：这台 Kindle 的内核（$(uname -r)）还没有对应的 binder 模块，没有启动，Kindle 不受影响。请在 Mini 里检查更新；更新后仍这样，请上传诊断" \
+        "VeraDroid: no binder module for kernel $(uname -r) yet, not started. Check for updates"
+    exit 1
+fi
+# Overlap kmod_load with framework_stop to shave ~1-2s off cold boot
+_kmod_pid=""
+( kmod_load ) & _kmod_pid=$!
+[ -d $R ] && [ -e $R/init -o -f $R/.demo ] || { wait "$_kmod_pid" 2>/dev/null || true; type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true; t "no system image at $R"; vd_notice "VeraDroid：找不到系统文件，请重新运行安装脚本" "VeraDroid: system files missing, run the installer again"; exit 1; }
 # 只在模拟器上验证过的机型：独立的看护进程（开机超时 / 启动脚本中途死掉时自己回到 Kindle）+ 开机后自检（tester.sh）
 test_begin
 FRAMEWORK_AFTER_SAVE='splash_begin 正在准备 3'
-framework_stop || { type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true; t "cannot pause kindle ui"; vd_notice "VeraDroid：没能暂停 Kindle 界面，没有启动" "VeraDroid: could not pause the Kindle UI, not started"; exit 1; }
+framework_stop || { wait "$_kmod_pid" 2>/dev/null || true; type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true; t "cannot pause kindle ui"; vd_notice "VeraDroid：没能暂停 Kindle 界面，没有启动" "VeraDroid: could not pause the Kindle UI, not started"; exit 1; }
+type host_amazon_pause >/dev/null 2>&1 && host_amazon_pause || true
+wait "$_kmod_pid" 2>/dev/null || true
+# 模块有、但没加载上（insmod 失败，例如内存里还留着别的 binder）：回 Kindle 并说明，不用等容器失败
+kmod_binder_ready || { t "binder module did not load: back to Kindle"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1
+    vd_notice "VeraDroid：binder 模块没能加载，已回到 Kindle。请重启 Kindle 后再试；仍不行请上传诊断" "VeraDroid: the binder module did not load, back to Kindle. Restart the Kindle and try again"; exit 1; }
 splash_update 12
 splash_after_stop &
 [ -x "$FBINK" ] || { t "no fbink; continuing with framebuffer/eips fallback"; FBINK=; }
@@ -371,6 +489,12 @@ type mini_preinstall_apk_pending >/dev/null 2>&1 && mini_preinstall_apk_pending 
 touch $X/ctl/sleep       # 开机画面期间，显示桥不画 Android 的帧（开机完成后 splash_end 放开）
 rm -f $W/epd.restarts $W/input.restarts   # watchdog.sh helpers_supervise：每次开机各最多重启 3 次
 display_start
+# Keep veradroid-epd at CFS normal on <=512MB / single-core Kindles so WeRead UI is never starved by RT preemption
+_epd_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+if [ "${CPU_CORES:-1}" -gt 1 ] 2>/dev/null && [ "${_epd_mt:-0}" -ge 650000 ] 2>/dev/null && [ -f "$W/epd.pid" ] && command -v chrt >/dev/null 2>&1; then
+    _epd_p=$(cat "$W/epd.pid" 2>/dev/null)
+    [ -n "$_epd_p" ] && chrt -f -p 25 "$_epd_p" >/dev/null 2>&1 && t "[rt] veradroid-epd (pid $_epd_p) set to SCHED_FIFO 25" || true
+fi
 settings_publish
 type appprof_publish >/dev/null 2>&1 && appprof_publish   # 每个应用的显示设置：合并表给桌面看（/dev/kfb/appprof）
 # 上次运行留在系统设置里的强制显示密度（多看在前台时换的，appprof.sh）：容器起来之前抹掉，开机一律是默认密度
@@ -386,6 +510,7 @@ hostns && echo "androidboot.hardware=kindle androidboot.zygote=zygote32 androidb
 tz_prepare
 zram_on
 slim_apply
+type slim_bootart_guard >/dev/null 2>&1 && slim_bootart_guard
 su_hide
 props_apply
 readahead_on

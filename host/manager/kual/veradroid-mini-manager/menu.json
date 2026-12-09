@@ -1,0 +1,73 @@
+{
+    "items": [
+        {
+            "name": "VeraDroid Mini 管理",
+            "priority": 1,
+            "items": [
+                {
+                    "name": "查看状态",
+                    "priority": 1,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--status",
+                    "exitmenu": false
+                },
+                {
+                    "name": "检查更新",
+                    "priority": 2,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--check-update",
+                    "exitmenu": false
+                },
+                {
+                    "name": "在线更新",
+                    "priority": 3,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--update",
+                    "exitmenu": false
+                },
+                {
+                    "name": "一键优化与修复",
+                    "priority": 4,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--optimize",
+                    "exitmenu": false
+                },
+                {
+                    "name": "深度诊断",
+                    "priority": 5,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--diagnose",
+                    "exitmenu": false
+                },
+                {
+                    "name": "上传诊断日志",
+                    "priority": 6,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--upload-log",
+                    "exitmenu": false
+                },
+                {
+                    "name": "安装 / 保留数据重装",
+                    "priority": 7,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--install",
+                    "exitmenu": false
+                },
+                {
+                    "name": "彻底重装",
+                    "priority": 8,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--clean-install",
+                    "exitmenu": false
+                },
+                {
+                    "name": "完整卸载",
+                    "priority": 9,
+                    "action": "bin/veradroid-mini-manager.sh",
+                    "params": "--uninstall",
+                    "exitmenu": false
+                }
+            ]
+        }
+    ]
+}

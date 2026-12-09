@@ -11,6 +11,11 @@ net_setup() {
       grep '^nameserver' "$(readlink -f /etc/resolv.conf)" 2>/dev/null; } > $W/resolv.conf
     # Wi-Fi 省电模式保持开着（电池优先）：仅在 WIFI_PS=off 或传书/下载（wifi_ps_tick）时关闭，避免离线/轻度阅读白耗电
     [ "${WIFI_PS:-auto}" = off ] && wifi_ps_off
+    # Issue #7: chroot/hostnet devices must have $X/hostnet ready BEFORE container_start so VdHostNet never races net_start
+    if type hostns >/dev/null 2>&1 && hostns; then
+        hostnet_fix_rules
+        hostnet_write
+    fi
     return 0
 }
 
@@ -88,7 +93,7 @@ hostnet_write() {
         [ -n "$addr" ] && echo "addr=$addr"
         [ -n "$gw" ] && echo "gw=$gw"
         for d in $ANDROID_DNS; do echo "dns=$d"; done
-        # 只要 IPv4：以前的 [0-9.]* 把 IPv6 的 "240c::6666" 截成了 "240"（用户诊断 632015 的 dns=240）
+        # 只要 IPv4：以前的 [0-9.]* 把 IPv6 的 "240c::6666" 截成了 "240"（用户诊断 的 dns=240）
         sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/dns=\1/p' "$(readlink -f /etc/resolv.conf)" 2>/dev/null
     } > $X/hostnet
     chmod 644 $X/hostnet
@@ -112,7 +117,10 @@ hostnet_fix_rules() {
 
 net_start() {
     # chroot 模式（内核没有 net 命名空间）：Android 和 Kindle 共用网络，不起 slirp，改走 hostnet
-    if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || hostns; then hostnet_fix_rules; hostnet_write; return 0; fi
+    if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || hostns; then
+        [ -s "$X/hostnet" ] || { hostnet_fix_rules; hostnet_write; }
+        return 0
+    fi
     [ -x "$SLIRP" ] || { t "net: $SLIRP missing, no network"; return 0; }
     rm -f $W/slirp.sock $W/slirp.log   # 旧日志也删：重启 slirp 时下面的等待会先读到上一个 slirp 的 "sent tapfd"（还没被截断），当成已经起来
     # 演示系统没有 DHCP 客户端，用 --configure 直接配好；真的 Android 自己 DHCP（slirp 发 .15）
@@ -127,7 +135,7 @@ net_start() {
 }
 
 # ---- 网络自愈（fix/1105-net-resume，2026-11-21 社区：KT6“待机一夜回来网络没了、一直转圈，退出再进才好”，
-#      KT5“读着读着断网、下一章加载不出来，只能退出”；用户诊断 00112413605C：解冻后几分钟用户自己点了重启 / 退出再进）----
+#      KT5“读着读着断网、下一章加载不出来，只能退出”；用户诊断：解冻后几分钟用户自己点了重启 / 退出再进）----
 # 待机（1.03 起 Kindle 真的会休眠）、关 / 开 Wi-Fi、换网络时，Kindle 的 wlan0 会被拆掉重建、DHCP 重新拿地址 / DNS。
 #  - chroot（hostnet，没有 net 命名空间的内核）：根因在 netd（pw5-516211 模拟器复现）：wlan0 一拆，netd 卡死在 clearTetheringRules
 #    的死循环里、占满一个核，之后所有命令超时，Android 的网络再也注册不回来。修法是换上修好的 netd（netd_hostnet_fix），下面的检查兜底。
@@ -221,12 +229,50 @@ net_frozen() { # Android 处于屏保或冻结态：不要做探测或重启 sli
     fi
 }
 # $1 = 为什么查（resume / thaw / change / periodic / manual）。在后台跑；同时只有一个。
+# 醒来 6 秒还没网（2026-12-08 反馈：mosquito、贰木木三、Wujie、你的避雷针，设备内反馈 433136e2 / GN433W / 001111e：
+# “唤醒后 Wi-Fi 默认是关的、不会自动重连”）。Kindle 认为 Wi-Fi 开着：推一把 wifid / cmd。Kindle 认为关着（wirelessEnable=0 或
+# disableInterfaces wifi=1），但进屏保前是开着的（$W/wifi.wason，sleep.sh 进屏保时记）、用户也没在 VeraDroid 里关过：是 Kindle 自己
+# 醒来没把 Wi-Fi 开回去（Kindle 界面停着时没人管它），我们开回去。用户在 Kindle 里开的飞行模式 / 关的 Wi-Fi，进屏保前就是关的，不碰。
+wifi_wake_heal() {
+    if [ "$(wifi_state 2>/dev/null)" = 1 ]; then
+        t "net check (resume): wifi still down after 6s, nudging wifid/cmd"
+        vd_timeout 5 lipc-set-prop com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+    elif [ -f $W/wifi.wason ] && [ ! -f $W/wifi.useroff ]; then
+        t "net check (resume): kindle left wifi off after wake although it was on before sleep, turning it back on"
+        wifi_set 1 >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
+    fi
+    rm -f $W/wifi.wason
+    return 0
+}
+# 共用 Kindle 网络（chroot / hostnet）：唤醒时 Kindle 拆掉重建 wlan0（ifindex 变了，诊断里大多 IP 都没变），Android 的以太网服务
+# 收到“网卡移除”以后重新跟踪这块网卡时把它当成 down，等一个“连接已就绪”的通知；hostnet 模式下 netd 不碰网卡，这个通知永远不来，
+# Android 从此没有默认网络，Kindle 自己却好好的（#826 等；模拟器复现：补发 remove uevent 后 Link state: down、NetworkAgent: null，
+# 补发 add / 改网卡属性都救不回来）。改一次以太网配置（UNASSIGNED 再改回 DHCP），服务停掉重来，按网卡当前状态（up）重新注册网络，
+# 15 秒内恢复。不碰 Kindle 的网卡。只在确实卡住、配置本来就是 DHCP / 无代理时做。
+hostnet_eth_kick() {
+    type adb_sh_t >/dev/null 2>&1 || return 1
+    hk_s=$(adb_sh_t 15 'dumpsys ethernet' 2>/dev/null | tr -d '\r')
+    printf '%s\n' "$hk_s" | grep -q 'Link state: down' || printf '%s\n' "$hk_s" | grep -q 'NetworkAgent: null' || return 1
+    printf '%s\n' "$hk_s" | grep -q 'IP assignment: DHCP' && printf '%s\n' "$hk_s" | grep -q 'Proxy settings: NONE' || return 1
+    adb_sh_t 15 'service call ethernet 2 i32 1 s16 UNASSIGNED s16 NONE' >/dev/null 2>&1
+    sleep 2
+    adb_sh_t 15 'service call ethernet 2 i32 1 s16 DHCP s16 NONE' >/dev/null 2>&1
+    t "net: android's ethernet tracking was stuck ($(printf '%s\n' "$hk_s" | grep -m1 'Link state' | sed 's/^ *//')): restarted it"
+    return 0
+}
 net_heal() {
     [ -f $W/booted ] || return 0
     nh_why=$1
     net_frozen && { t "net check ($nh_why): android frozen/saver, skipping"; return 0; }
     # 醒来以后 Kindle 要几秒到几十秒才重新连上 Wi-Fi：等它（最多 90 秒）。Kindle 自己没网（Wi-Fi 关着、飞行模式）就不是我们的事
-    i=0; while ! net_host_up && ! net_frozen && [ $i -lt 45 ]; do sleep 2; i=$((i + 1)); done
+    _nh_nudged=0
+    i=0; while ! net_host_up && ! net_frozen && [ $i -lt 45 ]; do
+        if [ "$nh_why" = resume ] && [ $_nh_nudged = 0 ] && [ $i -eq 3 ]; then _nh_nudged=1; wifi_wake_heal; fi
+        sleep 2; i=$((i + 1))
+    done
     net_frozen && { t "net check ($nh_why): android frozen/saver while waiting, skipping"; return 0; }
     net_host_up || { t "net check ($nh_why): kindle has no network itself, nothing to do"; return 0; }
     net_sig > $W/netheal.sig 2>/dev/null     # 这次检查开始时的网络：探测失败后和现在比，变了就是 Wi-Fi 在探测的时候被重建，不是真断网
@@ -259,7 +305,9 @@ net_heal() {
         hostnet_fix_rules
         [ "$(net_sig | cut -d' ' -f1)" = "$(sed -n 's/^iface=//p' $X/hostnet 2>/dev/null)" ] && hostnet_write >/dev/null
         type dns_apply >/dev/null 2>&1 && dns_apply
-        if netd_wedged; then
+        if hostnet_eth_kick; then
+            sleep 12
+        elif netd_wedged; then
             t "net: netd ($np) is spinning (old netd, wlan0 was removed): ending it, init restarts it"
             kill -9 "$np" 2>/dev/null; sleep 8
         else
@@ -336,6 +384,10 @@ netd_hostnet_fix() {
     hostns || return 0
     [ -f $VD/bin/netd-hostnet ] && [ -f $R/system/bin/netd ] || return 0
     cmp -s $VD/bin/netd-hostnet $R/system/bin/netd && return 0
+    if [ -f "$W/sqsh.mounted" ]; then
+        mount --bind $VD/bin/netd-hostnet $R/system/bin/netd 2>/dev/null && t "hostns: netd bound (hostnet mode)" || t "hostns: could not bind netd on squashfs"
+        return 0
+    fi
     if cp $VD/bin/netd-hostnet $R/system/bin/netd.new && chmod 755 $R/system/bin/netd.new && mv -f $R/system/bin/netd.new $R/system/bin/netd; then
         t "hostns: netd replaced with the fixed hostnet netd (no more hang when wlan0 goes away)"
     else

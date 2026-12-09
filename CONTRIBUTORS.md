@@ -11,6 +11,8 @@
 VeraDroid Mini is directly derived from [VeraDroid](https://github.com/xyc0677/veradroid). Special thanks to upstream contributors:
 
 - **ajie** (`xyc0677`) — Core architecture, container runtime, Hyper-Fluidity & Turbo Engine
+- **@shisandudetaipingyang** ([veradroid-mini-kpw4](https://github.com/shisandudetaipingyang/veradroid-mini-kpw4)) — KPW4 single-core CFS scheduler tuning, anti-starvation optimization, 512 MB ART/eMMC tuning, and InkReaderEink (#57) research
+- **@xLI4n** — Deep-sleep `powerd` CPU tick fix (#55, ~7× standby battery improvement)
 - **wongdean (夏目)** — Upstream VeraDroid contributions & community support
 - **Embrith余烬** — Upstream Chromium WebView (no-GMS) build & technical contributions
 - All contributors to [xyc0677/veradroid](https://github.com/xyc0677/veradroid)

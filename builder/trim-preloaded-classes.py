@@ -89,6 +89,22 @@ DROP_PREFIXES = (
     "android.provider.CalendarContract",
     "android.provider.CallLog",
     "android.provider.VoicemailContract",
+    # E-ink Mini dead/on-demand subsystems (still in boot classpath, loaded on demand if ever needed)
+    "android.media.",
+    "org.apache.http.",
+    "android.transition.",
+    "android.net.wifi.",
+    "android.ddm.",
+    "android.app.trust.",
+    "android.view.textservice.",
+    "com.android.internal.textservice.",
+    "android.graphics.pdf.",
+    "android.preference.",
+    "com.android.internal.appwidget.",
+    "android.gesture.",
+    "android.hardware.Sensor",
+    "android.hardware.display.WifiDisplay",
+    "android.webkit.",
 )
 
 

@@ -5,11 +5,11 @@
 #  - $SYS/battery.log：最多每 10 分钟一行“时间 电量 是否充电 状态(run/frozen/saver)”，看门狗顺手写；
 #    以后桌面可以据此画按天的耗电、分 Android 前台 / 冻结 / 屏保统计。超过 64 KB 截掉前一半。
 bat_level() {
-    b=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
+    b=$(vd_timeout 5 lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
     case "$b" in ''|*[!0-9]*) b=$(cat /sys/class/power_supply/*/capacity 2>/dev/null | head -1) ;; esac
     echo "$b"
 }
-bat_charging() { [ "$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)" = 1 ]; }
+bat_charging() { [ "$(vd_timeout 5 lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)" = 1 ]; }
 bat_baseline() { # 起算点：uptime 秒 电量
     b=$(bat_level); case "$b" in ''|*[!0-9]*) return 0 ;; esac
     echo "$(cut -d. -f1 /proc/uptime) $b" > $W/bat.start

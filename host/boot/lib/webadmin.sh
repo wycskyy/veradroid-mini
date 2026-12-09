@@ -615,7 +615,7 @@ wa_adbstart() { # 分钟（5..240，默认 30）
     wa_adb_validkeys | cut -f2 > $d/adb_keys.tmp && chown 1000:2000 $d/adb_keys.tmp && chmod 640 $d/adb_keys.tmp && mv -f $d/adb_keys.tmp $d/adb_keys \
         || { rm -f $d/adb_keys.tmp; echo "adb.error=write"; return 1; }
     echo $(( $(cut -d. -f1 /proc/uptime) + m * 60 )) > $W/adb.until
-    # 只有 adb_keys 里的电脑能连，靠的是 ro.adb.secure=1。legacy 镜像里有；PW6 / k49 的镜像里没设（.23 实测：空的时候
+    # 只有 adb_keys 里的电脑能连，靠的是 ro.adb.secure=1。legacy 镜像里有；PW6 / k49 的镜像里没设（测试机 实测：空的时候
     # 任何电脑 adb connect 都直接是 device，不认公钥）。ro.* 没设过时 root 可以设一次（之后谁也改不回去），adbd 启动时读它。
     # 设不上、或者读回来不是 1，就绝不打开。
     sec=$(adb_sh_t 8 'getprop ro.adb.secure' 2>/dev/null | tr -d '\r\n')

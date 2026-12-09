@@ -405,7 +405,7 @@ bt_power() {  # 1|0：开关 Kindle 的蓝牙（和 Kindle 设置里的开关是
     t "bt: power $1"
     # 只写 BTenable 关不掉：btfd 里还有别的“保持开启”请求（从飞行模式恢复时挂上的 intent 2，日志
     # “Deactivate:intent=1 … active=0x4”），BTenable 0 只撤掉 intent 1。加上 BTflightMode 1 才真的关掉
-    # （.23 PW6 5.19.5 实测：BTstate 1 -> 0）；开的时候先撤掉飞行模式再 BTenable 1。
+    # （测试机 PW6 5.19.5 实测：BTstate 1 -> 0）；开的时候先撤掉飞行模式再 BTenable 1。
     if [ "$1" = 1 ]; then
         lipc-set-prop -i $BTF BTflightMode 0 2>/dev/null
         lipc-set-prop -s $BTF BTenable 1 2>/dev/null || lipc-set-prop -i $BTF BTenable 1 2>/dev/null

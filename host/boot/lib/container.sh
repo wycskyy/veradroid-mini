@@ -85,6 +85,7 @@ vdshim_prepare() {
     case "${KFB_FASTIO:-1}" in 0) rm -f $X/fastio ;; 2) echo 2 > $X/fastio ;; *) echo 1 > $X/fastio ;; esac   # 1 = selective (databases keep real fsync), 2 = all no-op, 0 = off
     vs_dst=$R/system/lib/libvdshim.so
     [ -f "$VD/bin/libvdshim.so" ] && [ -f "$vs_dst" ] || return 0
+    [ -f "$W/sqsh.mounted" ] && return 0
     cmp -s "$VD/bin/libvdshim.so" "$vs_dst" && return 0
     cp "$VD/bin/libvdshim.so" "$vs_dst.new" && chmod 644 "$vs_dst.new" && mv -f "$vs_dst.new" "$vs_dst" &&
         t "ashmem: libvdshim.so installed" || { rm -f "$vs_dst.new"; t "ashmem: libvdshim.so not installed, image copy kept"; }
@@ -96,7 +97,7 @@ vdshim_prepare() {
 # 画面沿一条斜线错开一格（PW4 模拟器：首页右上角菜单，GLES 帧和 1:1 拷贝相比 x 946–987、y 861–1088 的 1021 个像素整体右移 1 像素；
 # 输入法窗口同样）。这个模块把不缩放、不旋转的图层按行原样拷贝，错位没有了，也省掉了 libagl 每帧的合成时间。
 hwc_prepare() {
-    if [ -f "$VD/bin/hwcomposer.kindle.so" ] && [ -d "$R/system/lib/hw" ]; then
+    if [ ! -f "$W/sqsh.mounted" ] && [ -f "$VD/bin/hwcomposer.kindle.so" ] && [ -d "$R/system/lib/hw" ]; then
         if ! cmp -s "$VD/bin/hwcomposer.kindle.so" "$R/system/lib/hw/hwcomposer.kindle.so"; then
             cp "$VD/bin/hwcomposer.kindle.so" "$R/system/lib/hw/hwcomposer.kindle.so.new" && chmod 644 "$R/system/lib/hw/hwcomposer.kindle.so.new" \
                 && mv -f "$R/system/lib/hw/hwcomposer.kindle.so.new" "$R/system/lib/hw/hwcomposer.kindle.so" && t "display: hwcomposer.kindle.so installed"
@@ -159,7 +160,17 @@ display_start() {
     fi
     : > $W/epd.log   # 追加方式打开：watchdog 的 log_cap 截短它时，显示桥接着写在新的末尾（不会留下空洞）
     case "${KFB_SCROLLWFM:-0}" in 1|a2) _sa2=1 ;; *) _sa2=0 ;; esac
-    $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-120} --hold ${KFB_HOLD:-70} --flip-input ${KFB_FLIPINPUT:-3000} --anim-mode ${KFB_ANIM_MODE:-1} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --scroll-delay ${KFB_SCROLLDELAY:-500} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 $_sa2 $(rot_args) >>$W/epd.log 2>&1 &
+    case "$(uname -r 2>/dev/null)" in
+        3.*|4.1.*)
+            $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-120} --hold ${KFB_HOLD:-70} --qpass ${KFB_QPASS:-0} --flip-input ${KFB_FLIPINPUT:-3000} --anim-mode ${KFB_ANIM_MODE:-0} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --scroll-delay ${KFB_SCROLLDELAY:-500} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 $_sa2 $(rot_args) >>$W/epd.log 2>&1 &
+            ;;
+        *)
+            _epd_pd=-1; case "${KFB_PWRDOWN:-1000}" in ""|*[!0-9]*) ;; *) _epd_pd=$KFB_PWRDOWN ;; esac
+            _epd_color=
+            case "$(uname -r 2>/dev/null)" in 5.*|6.*) _epd_color="--color ${KFB_COLOR:-1}" ;; esac
+            $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} $_epd_color --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-40} --hold ${KFB_HOLD:-0} --qpass ${KFB_QPASS:-0} --pace ${KFB_PACE:-0} --clean ${KFB_CLEAN:-0} --scroll-delay ${KFB_SCROLLDELAY:-240} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 $_sa2 --scroll-du ${KFB_SCROLLDU:-0} --img-gray ${KFB_IMG:-0} --gcn ${KFB_GCN:-0} --mono ${KFB_MONO:-0} --max-defer ${KFB_MAXDEFER:-1200} --flip-input ${KFB_FLIPINPUT:-2000} --reagl-min ${KFB_REAGL_MIN:-35} --anim-mode ${KFB_ANIM_MODE:-0} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --swipe ${KFB_SWIPE:-1} --pwrdown $_epd_pd $(rot_args) >>$W/epd.log 2>&1 &
+            ;;
+    esac
     echo $! > $W/epd.pid
     [ -n "${KFB_EPD_NICE:--8}" ] && renice -n "${KFB_EPD_NICE:--8}" "$!" >/dev/null 2>&1 || true
     rot_deg > $W/rotate
@@ -380,7 +391,7 @@ sysbin_wrap_mount() {   # 容器里（run_in_ns），/dev 的 tmpfs 建好之后
     #   dex2oat：应用自己（DexClassLoader / 插件框架）编 /data 下的代码时只做 verify-at-runtime，不用 speed；
     #   cmd：应用自己跑的 "cmd package compile ..."（自己给自己强制重编）不执行。
     # 真的程序复制到 /dev/vdbin（不能 bind：Android init 把根设成 shared，后面绑在 /system/bin/dex2oat 上的包装会传播到
-    # 同一个 peer 的 bind 上，包装 exec 自己死循环；.23 实测）。SYSBIN_WRAP=off 关掉。
+    # 同一个 peer 的 bind 上，包装 exec 自己死循环；测试机 实测）。SYSBIN_WRAP=off 关掉。
     [ "${SYSBIN_WRAP:-on}" = off ] && return 0
     for sw_n in dex2oat cmd; do
         [ -f $VD/boot/$sw_n-wrap.sh ] && [ -x $R/system/bin/$sw_n ] || continue
@@ -399,7 +410,7 @@ sysbin_wrap_mount() {   # 容器里（run_in_ns），/dev 的 tmpfs 建好之后
 # CLOCK_REALTIME_ALARM / CLOCK_BOOTTIME_ALARM，要 CAP_WAKE_ALARM；7.1 的 zygote 不给 system_server 这个权限（8.0 才加），
 # timerfd_create 返回 EPERM，AlarmManager 退回“Falling back to a handler”：所有闹钟改用一个按 uptime 计时的 Handler 消息，
 # 非唤醒和唤醒闹钟共用一条消息、后排的把前面的顶掉，休眠的时间也不算。结果：TIME_TICK 晚几分钟到几小时才到
-# （.23：TIME_TICK 过期 22 分钟还没发，下一条唤醒闹钟在 10 小时后），状态栏和应用里的时钟停着（1.00 用户反馈“时间还是不对”），
+# （测试机：TIME_TICK 过期 22 分钟还没发，下一条唤醒闹钟在 10 小时后），状态栏和应用里的时钟停着（1.00 用户反馈“时间还是不对”），
 # 应用的定时任务也一样。镜像修好之前（android/small-patches.py），开机前把这个库的副本改两处再绑上去：
 #   1. 时钟表 {REALTIME_ALARM, REALTIME, BOOTTIME_ALARM, BOOTTIME, MONOTONIC, REALTIME} 里的两个 *_ALARM 换成不要权限的
 #      REALTIME / BOOTTIME（休眠时不叫醒 Kindle：休眠归 Kindle 的 powerd；醒来后照样马上到期）；
@@ -439,7 +450,7 @@ alarmfix_mount() {     # 容器里（run_in_ns），/dev 的 tmpfs 建好之后�
 # 的 netlink 和周期 timerfd（CLOCK_BOOTTIME_ALARM）用 EPOLLWAKEUP 挂在 epoll 上。Android 冻结（屏保、返回 Kindle）后下一条
 # 电池 uevent / 定时器到期就把内核唤醒源（[timerfd] / NETLINK / eventpoll）激活，只有 healthd 下一次 epoll_wait 才放开，
 # 冻着就一直挂着：powerd 每次进休眠都在 1 ms 内被打回（"System out of suspend"、"Repeated_unknown_wakeup"），整夜不休眠
-# （用户诊断：uptime 和墙上时间一样走，电流 41-56 mA）。.23 实测冻结 1 秒后 [timerfd] 唤醒源就一直 active 到解冻。
+# （用户诊断：uptime 和墙上时间一样走，电流 41-56 mA）。测试机 实测冻结 1 秒后 [timerfd] 唤醒源就一直 active 到解冻。
 # 修法：bin/vdnocap（tools/vdnocap）绑到 /sbin/healthd 上，去掉 CAP_BLOCK_SUSPEND / CAP_WAKE_ALARM 再 exec 原来的 healthd
 # （原文件绑到 /dev/vdlib/healthd.real）：内核对没有 CAP_BLOCK_SUSPEND 的进程悄悄去掉 EPOLLWAKEUP，ALARM 定时器建不起来，
 # healthd 只靠 uevent 更新电量。不能对整个容器去掉：zygote 给 system_server capset CAP_BLOCK_SUSPEND，失败就中止。
@@ -466,7 +477,7 @@ container_start() {
     sysfont_prepare       # 系统字体：生成 $W/sysfont（run_in_ns 绑进去）
     hosts_prepare         # 屏蔽微信读书 RDelivery/RConfig 热更新域名（run_in_ns 绑进去）
     fstrim_defuse
-    appdata_owner_fix      # VeraHome 的数据目录主人要和 packages.list 一致，否则 installd 不让它有数据目录
+    appdata_owner_fix      # VeraHome 的数据目录维护者要和 packages.list 一致，否则 installd 不让它有数据目录
     type saver_tree_fix >/dev/null 2>&1 && saver_tree_fix     # 屏保文件夹 / 转换缓存的主人（桌面 uid 变了、被 root 动过），saver.sh
     docs_snapshot         # 开机完成后 after_boot 拿它核对 Kindle 书库（docs_verify）
     type media_snapshot >/dev/null 2>&1 && media_snapshot   # 同样记下 VeraDroid-Media 各目录的文件个数（media_verify）
@@ -479,6 +490,12 @@ container_start() {
         setsid unshare -m sh $VD/boot/veradroid.sh --in-chroot "$KFB_TOUCH" "$KFB_KEYS_VIRT" "$KFB_KEYS" </dev/null >>$LOG 2>&1 &
         P=$!                                      # exec 链（unshare -> sh -> pivot_init -> /init）保持同一个 PID
         [ -d $FZ ] && freezer_leave
+        _hc_i=0
+        while [ $_hc_i -lt 5 ]; do
+            kill -0 "$P" 2>/dev/null || { t "container exited early in hostns (pid $P)"; return 1; }
+            usleep 200000 2>/dev/null || break
+            _hc_i=$((_hc_i + 1))
+        done
         echo $P > $W/pid
         echo chroot > $W/mode
         t "container started (mount namespace only, no pid namespace): init=$P"
@@ -560,9 +577,13 @@ run_in_ns() {
     # Kindle 书库的挂载点在根下（见 common.sh 的 KLIB_MP）：根马上要变只读，先建好
     [ -f $R/.demo ] || mkdir -p $R$KLIB_MP 2>/dev/null
     [ -f $R/.demo ] || { type media_mkmp >/dev/null 2>&1 && media_mkmp; }   # 书和媒体放在 Kindle 空间：容器根下的挂载点（media.sh）
-    mount --bind $R $R || exit 1                       # pivot_root 要求新根是挂载点
+    mount --rbind $R $R || mount --bind $R $R || exit 1   # pivot_root 要求新根是挂载点；--rbind 保留 $R/system（SquashFS）及子挂载
     DEMO=; [ -f $R/.demo ] && DEMO=1
     [ -z "$DEMO" ] && mount -o remount,ro,bind $R
+    # Defense-in-depth: if $R/system was shadowed (e.g. non-recursive bind fallback), re-mount SquashFS inside the container ns
+    if [ -z "$DEMO" ] && [ ! -e "$R/system/bin/app_process32" ] && [ ! -e "$R/system/bin/app_process" ] && type sqsh_mount >/dev/null 2>&1; then
+        sqsh_mount --in-ns || exit 1
+    fi
     [ -d $R/acct ] && mount -t tmpfs -o rw,size=64k tmpfs $R/acct 2>/dev/null || true
     mount -t tmpfs -o nosuid,mode=755 tmpfs $R/dev || exit 1
     for n in null zero full tty random urandom kmsg fuse; do
@@ -607,7 +628,13 @@ run_in_ns() {
     for d in "$TOUCH" "$KEYS" "$PTKEYS"; do [ -c "$d" ] && chmod 666 "$d" 2>/dev/null; done
     [ -n "$TOUCH" ] && { touch $R/dev/input/event0; mount --bind "$TOUCH" $R/dev/input/event0; }
     [ -n "$KEYS" ]  && { touch $R/dev/input/event1; mount --bind "$KEYS" $R/dev/input/event1; }
-    [ -n "$PTKEYS" ] && { touch $R/dev/input/event2; mount --bind "$PTKEYS" $R/dev/input/event2; }   # Kindle 的翻页键 kindle-input-pt
+    if [ -n "$PTKEYS" ]; then                                                                        # Kindle 的翻页键 kindle-input-pt（用 mknod 建字符节点，避免 bind-mount 在热重载键位表时 EBUSY / 3.0 chroot 无法 umount）
+        _ptd=$(cat /sys/class/input/${PTKEYS##*/}/dev 2>/dev/null)
+        case "$_ptd" in
+            [0-9]*:[0-9]*) mknod -m 666 $R/dev/input/event2 c ${_ptd%%:*} ${_ptd#*:} ;;
+            *) touch $R/dev/input/event2; mount --bind "$PTKEYS" $R/dev/input/event2 ;;
+        esac
+    fi
     [ -n "$KFB_BTKEYS" ] && [ -c "$KFB_BTKEYS" ] && { touch $R/dev/input/event3; mount --bind "$KFB_BTKEYS" $R/dev/input/event3; }   # 蓝牙翻页器桥 veradroid-btkeys（bt.sh）
     mount --bind $X $R/dev/kfb
     # 墨水屏：系统里的显示后端直接写 Kindle 的帧缓冲、发刷新
@@ -637,7 +664,7 @@ run_in_ns() {
     done
     # BatteryStatsService 的 KernelWakelockReader 每隔几分钟读 /proc/wakelocks 或 /d/wakeup_sources（/d -> /sys/kernel/debug）；
     # 文件不存在会触发 KernelWakelockReader Slog.wtf，0 字节空文件又会触发 BatteryStatsImpl "All kernel wakelocks had time of zero / were set stale"
-    # Slog.wtf（用户诊断 43313616300AD 实证：dropbox 积压百余份 wtf）。先 rw 挂载 tmpfs 写入表头+1 条静态占位记录再 remount ro（busybox mount 不支持 ro->remount,rw），双路彻底静音且保持宿主 debugfs 隔离。
+    # Slog.wtf（用户诊断 实证：dropbox 积压百余份 wtf）。先 rw 挂载 tmpfs 写入表头+1 条静态占位记录再 remount ro（busybox mount 不支持 ro->remount,rw），双路彻底静音且保持宿主 debugfs 隔离。
     if [ -d $R/sys/kernel/debug ]; then
         if mount -t tmpfs -o rw,size=4k tmpfs $R/sys/kernel/debug; then
             if [ ! -e /proc/wakelocks ]; then
@@ -656,7 +683,7 @@ run_in_ns() {
         mount --bind /usr/java/lib/fonts $R/fonts
     else
         mkdir -p $SYS/data && mount --bind $SYS/data $R/data && mount -o remount,bind,nosuid,nodev,noatime $R/data
-        # WeRead tmpfs xlog inside container mount ns (works on both 3.0 chroot and 4.1+/4.9+/5.x)
+        # WeRead tmpfs xlog inside container mount ns (keep cache on real ext4 so StatFs(getCacheDir()) reports full free space and cache/dataImage persists)
         if [ "${SINGLE_APP:-}" = "com.tencent.weread.eink" ] && [ -d "$R/data/data/com.tencent.weread.eink" ] && [ ! -L "$R/data/data/com.tencent.weread.eink" ]; then
             _wx_ug=$(stat -c '%u:%g' "$R/data/data/com.tencent.weread.eink" 2>/dev/null)
             _wx_u=${_wx_ug%%:*}; _wx_g=${_wx_ug#*:}
@@ -714,6 +741,44 @@ run_in_ns() {
         mkdir -p $R/data/media/0/KindleFonts $R/data/media/0/Fonts
         [ -d /usr/java/lib/fonts ] && mount --bind /usr/java/lib/fonts $R/data/media/0/KindleFonts
         [ -d $VD/fonts ] && mount --bind $VD/fonts $R/data/media/0/Fonts
+        # 挂载 Kindle 原生用户字体目录（/mnt/base-us/fonts，如京华老宋体），只读绑进 Android 防止写脏或干扰 Kindle 字体索引（社区 #37）
+        # 微信读书目录只挂到子目录 /sdcard/WeRead/Fonts/KindleFonts，保证 /sdcard/WeRead/Fonts 本身可写（否则微信读书在线下载字体报 EROFS 失败）；
+        # Android FUSE sdcard 守护进程会屏蔽 S_IFLNK 符号链接，因此改用按文件只读 bind-mount（最多 16 个 .ttf/.otf/.ttc）：
+        # 0 字节额外磁盘占用，在 FUSE 下以普通文件呈现，且保持 /sdcard/WeRead/Fonts 100% 可写。
+        if [ -d /mnt/base-us/fonts ] && [ ! -L /mnt/base-us/fonts ]; then
+            mkdir -p $R/data/media/0/KindleUserFonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null
+            chmod 777 $R/data/media/0/WeRead $R/data/media/0/WeRead/Fonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/KindleUserFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/KindleUserFonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null || true
+            # Clean legacy symlinks & leftover 0-byte bind stubs under WeRead/Fonts/
+            for _wf in $R/data/media/0/WeRead/Fonts/*; do
+                [ -L "$_wf" ] && rm -f "$_wf" 2>/dev/null || true
+                if [ -f "$_wf" ] && [ ! -s "$_wf" ] && ! grep -q " $_wf " /proc/mounts 2>/dev/null; then
+                    rm -f "$_wf" 2>/dev/null || true
+                fi
+            done
+            _wf_n=0
+            for _kf in /mnt/base-us/fonts/*; do
+                [ -f "$_kf" ] || continue
+                _kfn=${_kf##*/}
+                case "$_kfn" in
+                    *.ttf|*.TTF|*.otf|*.OTF|*.ttc|*.TTC)
+                        [ "$_wf_n" -ge 16 ] && break
+                        _wt="$R/data/media/0/WeRead/Fonts/$_kfn"
+                        [ -L "$_wt" ] && rm -f "$_wt" 2>/dev/null || true
+                        if [ -s "$_wt" ] && ! grep -q " $_wt " /proc/mounts 2>/dev/null; then
+                            continue
+                        fi
+                        : > "$_wt" 2>/dev/null || continue
+                        if mount --bind "$_kf" "$_wt" 2>/dev/null; then
+                            mount -o remount,ro,bind "$_wt" 2>/dev/null || true
+                            _wf_n=$((_wf_n + 1))
+                        else
+                            rm -f "$_wt" 2>/dev/null || true
+                        fi ;;
+                esac
+            done
+        fi
         chmod 777 $R/data/media/0/Fonts 2>/dev/null
         sysfont_mount        # 系统字体（SYSTEM_FONT）：上面 sysfont_prepare 准备好的才绑
         hosts_mount          # 容器 /etc/hosts（屏蔽微信读书 RDelivery/RConfig 热更新域名）
@@ -744,6 +809,10 @@ run_in_ns() {
     # 栈不限大小时内核改用自底向上的老布局（库从 TASK_SIZE/3 ≈ 0x2a000000 往上放），0x70000000 一带空出来，重定位和编译都正常。
     # 只影响容器里的进程（Android 的 init 及其子进程继承），不碰 Kindle。docs/legacy-perf.md。
     # 0.8.7 起的镜像把启动镜像编在 0x30000000（ro.vd.artbase）：用默认的自顶向下布局，不改栈限制（vd_art_stack，lib/common.sh）
+    if [ ! -e "$R/system/bin/app_process32" ] && [ ! -e "$R/system/bin/app_process" ]; then
+        echo "veradroid: FATAL /system is empty (missing app_process; squashfs mount shadowed or failed)" >&2
+        exit 1
+    fi
     vd_art_stack $R/system/build.prop
     # legacy：HOSTNS 也走 pivot_root（在 unshare -m 的私有挂载命名空间里），不直接 chroot
     exec $VD/bin/pivot_init $R mnt /init --second-stage

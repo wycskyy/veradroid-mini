@@ -2,7 +2,70 @@
 # 桌面 / 面板发给宿主的命令：一个 FIFO（$X/ctl/cmd），宿主阻塞读，没有命令时一点 CPU 都不用。
 # 一行一条：exit stop restart diag diag-upload feedback clear invert status apply | light N | warmth N | wifi 0|1
 #   compile all|<包> | localupdate check|install（完整列表见 docs/host-settings.md）
+# 诊断上传只发匿名 ID：保留前 6 位（机型代码，用来认机型），其余换成加盐哈希。以前直接发完整序列号（2026-12-07 审计）
+vd_diag_anon_id() {
+    _va_r=$1
+    case "$_va_r" in ''|unknown|mini-unknown) printf '%s\n' "$_va_r"; return 0 ;; esac
+    [ "${#_va_r}" -le 8 ] && { printf '%s\n' "$_va_r"; return 0; }
+    _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | sha256sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | md5sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=x
+    printf '%s%s\n' "$(printf '%s' "$_va_r" | cut -c1-6)" "$_va_h"
+}
 numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+# Ensure /data/data/<pkg>/files (and /data/user/0/<pkg>/files if not symlinked) exists and is owned by the package's
+# real UID from packages.list so statvfs64(context.getFilesDir()) can never fail with ENOENT/EACCES -> 0L.
+app_files_dir_fix() { # pkg
+    case "$1" in ''|*[!A-Za-z0-9._]*) return 0 ;; esac
+    _afd_u=$(awk -v p="$1" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+    case "$_afd_u" in ''|*[!0-9]*) return 0 ;; esac
+    for _afd_base in "$SYS/data/data/$1" "$SYS/data/user/0/$1"; do
+        [ -L "$_afd_base" ] && continue
+        [ -d "$_afd_base" ] || { mkdir -p "$_afd_base" 2>/dev/null && chown "$_afd_u:$_afd_u" "$_afd_base" 2>/dev/null && chmod 700 "$_afd_base" 2>/dev/null; }
+        [ -d "$_afd_base" ] && [ ! -L "$_afd_base" ] || continue
+        _afd_f="$_afd_base/files"
+        [ -L "$_afd_f" ] && continue
+        mkdir -p "$_afd_f" 2>/dev/null || continue
+        chown "$_afd_u:$_afd_u" "$_afd_base" "$_afd_f" 2>/dev/null || true
+        chmod 700 "$_afd_base" "$_afd_f" 2>/dev/null || true
+    done
+    return 0
+}
+# Clean WeRead external storage & stale DB/cache on uninstall/downgrade while STRICTLY preserving /sdcard/WeRead/Fonts
+weread_clean_ext_data() {
+    for _wcd in "$SYS/data/media/0/Android/data"/com.tencent.weread*; do
+        [ -e "$_wcd" ] && [ ! -L "$_wcd" ] && rm -rf "$_wcd" 2>/dev/null || true
+    done
+    if [ -d "$SYS/data/media/0/WeRead" ] && [ ! -L "$SYS/data/media/0/WeRead" ]; then
+        for _wce in "$SYS/data/media/0/WeRead"/* "$SYS/data/media/0/WeRead"/.[!.]* "$SYS/data/media/0/WeRead"/..?*; do
+            [ -e "$_wce" ] || [ -L "$_wce" ] || continue
+            case "${_wce##*/}" in Fonts) continue ;; esac
+            rm -rf "$_wce" 2>/dev/null || true
+        done
+    fi
+    t "weread: cleaned external data/cache (Fonts preserved)"
+}
+android_panel_open() {
+    # Launch MiniPanelActivity immediately with zero synchronous pre-work; pin WeRead oom_score_adj=-500
+    # asynchronously so AMS's VISIBLE_APP_ADJ(100) demotion cannot trigger lmkd kill without adding pull-down latency.
+    # 上一次下拉的 am start 还没做完：不再起第二个（#91 KPW3：每次下拉都起一个 JVM，几个互相抢 CPU，谁都在 10 秒内起不来、全被杀）
+    alive "$W/panel.am.pid" && return 0
+    ( [ -d "$X/home" ] || { type kfb_home_chown >/dev/null 2>&1 && kfb_home_chown; }
+      # 时限 60 秒：am 要先起一个 JVM，KV 模板上打开面板实测 25 秒，以前 10 秒到点就被杀、面板永远出不来（本来就在后台）
+      adb_sh_t 60 "am start -f 0x14000000 -n ${PANEL_COMPONENT:-com.veradroid.mini/.MiniPanelActivity}" >/dev/null 2>&1 & _ap=$!
+      echo "$_ap" > "$W/panel.am.pid"
+      ( type single_app_protect >/dev/null 2>&1 && single_app_protect; sleep 1; type single_app_protect >/dev/null 2>&1 && single_app_protect; sleep 2; type single_app_protect >/dev/null 2>&1 && single_app_protect ) </dev/null >/dev/null 2>&1 &
+      type status_write >/dev/null 2>&1 && status_write
+      wait "$_ap" 2>/dev/null
+      rm -f "$W/panel.am.pid"
+      # In fast/DU mode (CLEAN=0), trigger a single clean FULL refresh 400ms after MiniPanelActivity opens
+      # so underlying book text ghosting doesn't bleed through panel labels.
+      if [ "${KFB_SMOOTH:-2}" = 4 ] || [ "${KFB_MODE:-0}" = 3 ]; then
+          usleep 400000 2>/dev/null || sleep 1
+          type epd_send >/dev/null 2>&1 && epd_send FULL >/dev/null 2>&1 || true
+      fi ) </dev/null >/dev/null 2>&1 3>&- &
+}
+[ -f "$VD/boot/lib/nativepanel.sh" ] && . "$VD/boot/lib/nativepanel.sh"
 # 桌面看完的 $X/ctl/<名字>（目录属 root，桌面自己删不掉）。命令 FIFO 是 666、Android 里任何应用都能写：
 # act.lock（锁屏请求）、lock.reset（密码重置）、usb.ask（USB 询问）被别的应用抢先删掉，就能躲过锁屏 / 吞掉提示。
 # 这三个只认 wa 来的（VeraHome 私有目录里的请求，webadmin.sh 的 wa_request 核对属主是 VeraHome），FIFO 来的不删。
@@ -68,7 +131,7 @@ fwd_on() {
     upload_dir_fix 2>/dev/null     # 打开传书：暂存目录现在就要能写（common.sh）
     # 共用 Kindle 网络（chroot / hostnet：KT6 5.17、老机型）时没有 slirp，传书网页的端口就在 Kindle 自己的 wlan0 上，
     # 但 Kindle 的防火墙默认拦掉进来的连接：临时放行这一个端口（关传书时撤掉）。以前这里只记一句 "no slirp control"，
-    # 传书网页打不开（用户诊断 632015 连开了 5 次）。
+    # 传书网页打不开（用户诊断 连开了 5 次）。
     if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || hostns; then
         fdev=$(sed -n 's/^iface=\([A-Za-z0-9_.-]*\)$/\1/p' $X/hostnet 2>/dev/null | head -1); [ -n "$fdev" ] || fdev=wlan0
         iptables -C INPUT -i $fdev -p tcp --dport $1 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i $fdev -p tcp --dport $1 -j ACCEPT 2>/dev/null
@@ -141,8 +204,10 @@ diag_upload() {
     sz=$(stat -c %s "$tgz" 2>/dev/null || echo 0)
     id=$(cat "$SYS/device-id" 2>/dev/null | tr -cd '0-9A-Za-z' | cut -c1-40)
     [ -n "$id" ] || id=unknown
+    id=$(vd_diag_anon_id "$id")
     hwmodel=$(cat "$SYS/model" 2>/dev/null | tr -cd '0-9A-Za-z_.-' | cut -c1-32)
-    ver=$(cat "$SYS/version" 2>/dev/null | tr -cd '0-9A-Za-z_.-' | cut -c1-32)
+    ver=$(cat "$VD/build" 2>/dev/null || cat "$SYS/version" 2>/dev/null)   # build（0.4.x）优先；version 一直是 0.1.0
+    ver=$(printf '%s' "$ver" | tr -cd '0-9A-Za-z_.-' | cut -c1-32)
     _co=; _dp=; _di=; _dd=
     _nc=/mnt/base-us/veradroid-mini/network.conf
     if [ -f "$_nc" ] && [ ! -L "$_nc" ]; then
@@ -443,7 +508,7 @@ cmd_listen() {
     cmdfifo=$X/ctl/cmd
     # 已经是 FIFO 就沿用，不要先删再建：解冻时桌面马上会发命令（appdisp / status），删掉的那一瞬间
     # Java 的 FileOutputStream 会在原地建一个普通文件，mkfifo 随之失败（"File exists"），命令通道从此没了，
-    # 返回 Kindle / 设置全都没反应（用户诊断 632015：解冻后只能重启 Kindle）。不是 FIFO 就删掉重建，重试几次。
+    # 返回 Kindle / 设置全都没反应（用户诊断：解冻后只能重启 Kindle）。不是 FIFO 就删掉重建，重试几次。
     i=0
     while [ ! -p $cmdfifo ] && [ $i -lt 20 ]; do
         rm -f $cmdfifo; mkfifo $cmdfifo 2>/dev/null; i=$((i + 1))
@@ -492,9 +557,12 @@ cmd_listen() {
         usbswitch) type usb_switch >/dev/null 2>&1 && usb_switch ;;   # 插线提示里点了“切换”：回到 Kindle 进 USB 传输（usb.sh）
         usbnoask)  type usb_noask >/dev/null 2>&1 && usb_noask ;;     # 插线提示里点了“不再询问”
         stop)    do_stop ;;
+        quit_full)
+                 t "quit_full requested (forcing full container stop)"
+                 VD_FORCE_STOP=1 VD_STOP_REASON="panel: quit_full" do_stop ;;
         restart) do_restart ;;
         diag)    rm -f "$X/ctl/diag.res"; ( if type mini_diag_upload >/dev/null 2>&1; then mini_diag_upload; else diag_save; touch "$X/ctl/diag.done"; fi ) </dev/null >/dev/null 2>&1 3>&- & ;;
-        mini-update) rm -f "$X/ctl/mini-update.result"; ( if type mini_update_run >/dev/null 2>&1; then mini_update_run; else printf '%s\n' "ERR|当前版本不支持在线更新" > "$X/ctl/mini-update.result.tmp.$$" && chmod 644 "$X/ctl/mini-update.result.tmp.$$" 2>/dev/null && mv -f "$X/ctl/mini-update.result.tmp.$$" "$X/ctl/mini-update.result"; fi ) </dev/null >/dev/null 2>&1 3>&- & ;;
+        mini-update) printf 'RUN|正在连接更新服务器...\n' > "$X/ctl/mini-update.result.tmp.$$" 2>/dev/null && chmod 644 "$X/ctl/mini-update.result.tmp.$$" 2>/dev/null && mv -f "$X/ctl/mini-update.result.tmp.$$" "$X/ctl/mini-update.result" 2>/dev/null || rm -f "$X/ctl/mini-update.result"; ( if type mini_update_run >/dev/null 2>&1; then mini_update_run; else printf '%s\n' "ERR|当前版本不支持在线更新" > "$X/ctl/mini-update.result.tmp.$$" && chmod 644 "$X/ctl/mini-update.result.tmp.$$" 2>/dev/null && mv -f "$X/ctl/mini-update.result.tmp.$$" "$X/ctl/mini-update.result"; fi ) </dev/null >/dev/null 2>&1 3>&- & ;;
         mini-clean-cache) rm -f "$X/ctl/mini-clean.result"; ( mini_clean_cache ) </dev/null >/dev/null 2>&1 3>&- & ;;
         diag-upload) ( diag_upload ) 3>&- & ;;        # 保存诊断并把归档上传到服务器 data/diagnostics
         feedback)    ( diag_upload note ) 3>&- & ;;   # 同上，另把用户在“问题反馈”里写的话（ctl/feedback.txt）放进归档
@@ -582,6 +650,7 @@ cmd_listen() {
                 chmod 777 $SYS/data/media/0 $SYS/data/media/0/WeRead $SYS/data/media/0/Download 2>/dev/null
                 mkdir -p "$SYS/data/media/0/Android/data/$a" 2>/dev/null
                 chmod 777 "$SYS/data/media/0/Android/data/$a" 2>/dev/null
+                app_files_dir_fix "$a"
                 t "appdirs $a: WeRead/Android/data writable" ;;
             esac ;;
         uninstallapp) # 卸载普通应用：宿主 root 跑 pm uninstall，避免 deletePackage 需要 observer
@@ -611,6 +680,10 @@ cmd_listen() {
                                   r2=$(adb_sh "cmd package uninstall $a" 2>&1 | tr '\n' ' ') ;;
                           esac
                           case "$r2" in *Success*) r=$r2 ;; *) [ -n "$r2" ] && r=$r2 ;; esac ;;
+                  esac
+                  case "$r" in
+                      *Success*)
+                          case "$a" in com.tencent.weread*) weread_clean_ext_data ;; esac ;;
                   esac
                   type compile_release >/dev/null 2>&1 && compile_release
                   echo "$r" > $X/ctl/uninst.$a.tmp && chmod 644 $X/ctl/uninst.$a.tmp && mv -f $X/ctl/uninst.$a.tmp $X/ctl/uninst.$a ) 3>&- & ;;
@@ -690,7 +763,15 @@ cmd_listen() {
                   t "install: done $iname -> $ist"
                   # 装好了：后台低优先级预编译（compile.sh；packages.list 变了，扫描会找到新装的包）
                   type compile_release >/dev/null 2>&1 && compile_release
-                  case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch
+                  case "$r" in *Success*)
+                      _inst_d=$(ls -td "$SYS"/data/app/*-[0-9]* 2>/dev/null | head -n 1)
+                      if [ -n "$_inst_d" ]; then
+                          _inst_p=${_inst_d##*/}; _inst_p=${_inst_p%-*}
+                          app_files_dir_fix "$_inst_p"
+                          type slim_seed_aot >/dev/null 2>&1 && slim_seed_aot || true
+                          type aot_fetch_pkg >/dev/null 2>&1 && aot_fetch_pkg "$_inst_p" >/dev/null 2>&1 || true
+                      fi
+                      type compile_watch >/dev/null 2>&1 && compile_watch
                       type shizuku_start >/dev/null 2>&1 && shizuku_start ;; esac
                   case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install ;; esac ) 3>&- &
             fi ;;
@@ -721,8 +802,13 @@ cmd_listen() {
         media)   type media_cmd >/dev/null 2>&1 && ( media_cmd "$a" ) 3>&- & ;;   # media info | set <目录> on|off | cancel <目录>|all | dismiss（media.sh；真正搬文件在下次启动 Android 之前）
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" 3>&- ;;   # bt list|scan|enable|disable|bond|connect|disconnect|unbond|map|swap|bridge（bt.sh）
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
-        poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
-        wifi)    case "$a" in 0|1) wifi_set "$a"; status_write ;; esac ;;
+        poke|dl.active) touch $W/dl.active 2>/dev/null; [ -f "$X/ctl/sleep" ] || [ -f "$W/saver_frozen" ] || vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
+        wifi)    case "$a" in
+                     0) touch "$W/wifi.useroff" 2>/dev/null; rm -f "$W/wifi.sleepoff" "$W/wifi.idleoff"; wifi_set 0; status_write ;;
+                     1) rm -f "$W/wifi.useroff"; wifi_set 1; status_write ;;
+                 esac ;;
+        rescan_apks)
+                 type mini_rescan_apks >/dev/null 2>&1 && ( mini_rescan_apks ) </dev/null >>"$LOG" 2>&1 3>&- & ;;
         directboot)
             case "$a" in
                 1) ( [ -f "$VD/boot/direct-boot/enable-direct-boot.sh" ] && VD="$VD" sh "$VD/boot/direct-boot/enable-direct-boot.sh" >>"$LOG" 2>&1 && t "directboot: enabled"; status_write ) </dev/null >/dev/null 2>&1 3>&- & ;;
@@ -731,7 +817,23 @@ cmd_listen() {
         wifilist)    ( wifi_list ) 3>&- & ;;
         wifiscan)    ( wifi_scan ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;
-        panel)   ( [ -d "$X/home" ] || { type kfb_home_chown >/dev/null 2>&1 && kfb_home_chown; }; adb_sh_t 10 "am start -f 0x10020000 -n ${PANEL_COMPONENT:-com.veradroid.mini/.MiniPanelActivity}" >/dev/null 2>&1 & type status_write >/dev/null 2>&1 && status_write ) </dev/null >/dev/null 2>&1 3>&- & ;;
+        panel)   if type native_panel_enabled >/dev/null 2>&1 && native_panel_enabled; then
+                     native_panel_open
+                 else
+                     android_panel_open
+                 fi ;;
+        full|fl_up|fl_down|wm_up|wm_down|mode_fast|mode_clear|statusbar|wereadcover|nativepanel|panel_android)
+                 type native_panel_cmd >/dev/null 2>&1 && native_panel_cmd "$c" "$a" ;;
+        savertrans)
+                 case "$a" in
+                     0|1)
+                         printf '%s\n' "$a" > "$SYS/saver-trans" 2>/dev/null
+                         printf '%s\n' "$a" > "$X/saver-trans" 2>/dev/null && chmod 644 "$X/saver-trans" 2>/dev/null || true
+                         vd_conf_set "$SYS/settings.conf" KFB_SAVER_TRANS "$a" 2>/dev/null || true
+                         KFB_SAVER_TRANS="$a"
+                         settings_publish
+                         t "screensaver: transparent mode set to $a" ;;
+                 esac ;;
         dns)     case "$a" in ali) a=aliyun ;; dnspod) a=tencent ;; esac
                  case "$a" in
                      auto|aliyun|tencent|google)

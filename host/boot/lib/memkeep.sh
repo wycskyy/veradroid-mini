@@ -4,14 +4,14 @@
 # 1. lmkd 杀进程的门槛（LMK_MINFREE）
 #    Android 7.1 的 lmkd（Kindle 5.x 内核没有内核 LMK，lmkd 用 memcg 压力事件）：空闲内存和文件缓存都低于某一档就杀
 #    oom_adj 不小于那一档的进程。ActivityManager 按“内存 + 屏幕尺寸”选表，Kindle 的大屏选了大屏手机那一档：
-#    文件缓存 < 126 MB 就杀 adj >= 300、< 144 MB 杀缓存的应用。1 GB 的 PW6（.18，2026-11-18）上打开豆瓣阅读 / 晋江，
+#    文件缓存 < 126 MB 就杀 adj >= 300、< 144 MB 杀缓存的应用。1 GB 的 PW6（测试机，2026-11-18）上打开豆瓣阅读 / 晋江，
 #    多看、微信读书、豆瓣自己都被杀（桌面 adj 100、输入法 adj 200 也只差一档）。有了 zram，文件缓存常年在 120–150 MB，
 #    这张表等于“一打开大应用就清后台”。
 #    512 MB（2026-11-21 改）：前台 / 可见 / 可感知仍是 8 / 12 / 16 MB，备份 32 MB、缓存的应用 56 / 64 MB（以前 20 / 24 / 32 MB）。
 #    PW5 用户诊断：番茄 + 它的编译把交换区占满、zram 分配失败，内核一直在换页（49 次 page allocation failure），
 #    可文件页（应用的代码，正在被反复读回来）一直在 32 MB 以上，按旧表一个后台进程也不杀，机器卡死到只能强制重启。
 #    auto：< 700 MB 用小内存表；1 GB 用 24/32/40/48/80/96 MB（前台 / 可见（桌面）/ 可感知（输入法）/
-#    备份 / 缓存）。.18 实测同样三个大应用：lmkd 一次都没杀，多看回去 0.9 s（以前冷启动 2.1 s）。
+#    备份 / 缓存）。测试机 实测同样三个大应用：lmkd 一次都没杀，多看回去 0.9 s（以前冷启动 2.1 s）。
 #    stock = 不改（原厂表）；也可以直接写 "页数:adj ..."（最多 6 对，1 页 = 4 KB）。
 # 2. 第二块 zram（zram_extra）：zram0 已经在用（Kindle 自己开的，或者上次运行留下的，只能空着时改大小）而且比 ZRAM_MB 小，
 #    用 hot_add 再加一块补上差额，不用 swapoff。只在 >= 700 MB 的机型上做（512 MB 机型有 zram_grow，压缩数据也占内存）。
@@ -118,7 +118,7 @@ mem_keep_tick() {
 mem_keep_off() { bg_thaw_all; [ -d $MEMKEEP_CG ] && rmdir $MEMKEEP_CG 2>/dev/null; return 0; }
 
 # ---- 切换应用冻结后台（BG_FREEZE，默认关；实验开关）----
-# 2026-11-25 用户诊断 4330943330AB（PW6 微信读书）实证：Android 7.1 没有内核/AMS 级应用冻结协同，切走 1 秒直接 SIGSTOP
+# 2026-11-25 用户诊断（PW6 微信读书）实证：Android 7.1 没有内核/AMS 级应用冻结协同，切走 1 秒直接 SIGSTOP
 # 会打断 onStop/SQLite 提交（Activity stop timeout），60 秒内 TIME_TICK 广播必然触发 BroadcastQueue ANR 被 system_server
 # SIGKILL，导致微信读书下载卡住与缓存书籍丢失（WRBook-wal 恢复 917 帧）。因此默认关闭；手动开启时也至少等待 BG_FREEZE_DELAY（15s）。
 bg_pkg_pids() {
@@ -389,7 +389,15 @@ boot_block_apply() {
 wifi_idle_tick() {
     [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || return 0
     type wifi_dev >/dev/null 2>&1 && type wifi_set >/dev/null 2>&1 || return 0
-    [ -f $W/wifi.idleoff ] && return 0
+    if [ -f $W/wifi.idleoff ]; then
+        # 关掉以后又有人碰屏幕：开回来。以前只在换应用时开，一直在微信读书里看书、想查百科时就上不了网（#101，PW6 2.0.72）
+        wi_lt=$(stat -c %Y $X/lasttouch 2>/dev/null || echo 0); wi_ot=$(stat -c %Y $W/wifi.idleoff 2>/dev/null || echo 0)
+        if [ "$wi_lt" -gt "$wi_ot" ] 2>/dev/null; then
+            rm -f $W/wifi.idleoff $W/wifi.idle
+            wifi_set 1 && t "wifi: back on (screen touched after idle off)"
+        fi
+        return 0
+    fi
     [ -f $W/fwd.id ] && { rm -f $W/wifi.idle; return 0; }       # 传书网页开着
     [ -f $W/dl.active ] && [ $(( $(date +%s) - $(stat -c %Y $W/dl.active 2>/dev/null || echo 0) )) -lt 35 ] && { rm -f $W/wifi.idle; return 0; }   # 下载进行中不关 Wi-Fi
     wi_d=$(wifi_dev); wi_now=$(cut -d. -f1 /proc/uptime)
@@ -404,6 +412,9 @@ wifi_idle_tick() {
         wi_since=$wi_now
     fi
     echo "$wi_now $wi_b $wi_since" > $W/wifi.idle
+    # 人还在用（这段时间里碰过屏幕，比如一直在翻页看书）：网络再闲也不关，免得要联网时 Wi-Fi 已经没了
+    wi_lt=$(stat -c %Y $X/lasttouch 2>/dev/null || echo 0)
+    [ $(( $(date +%s) - wi_lt )) -lt $((WIFI_IDLE_OFF_MIN * 60)) ] 2>/dev/null && return 0
     if [ $((wi_now - wi_since)) -ge $((WIFI_IDLE_OFF_MIN * 60)) ]; then
         wifi_set 0 && { touch $W/wifi.idleoff; rm -f $W/wifi.idle; t "wifi: idle ${WIFI_IDLE_OFF_MIN} min, turned off (on again at the next app switch)"; }
     fi

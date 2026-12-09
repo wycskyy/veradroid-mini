@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Standalone release packager for VeraDroid Mini.
-# Stages in /tmp/ and outputs release tarballs to $OUT_DIR.
+# Standalone release packager for VeraDroid Mini (on the build host).
+# NEVER writes to /root/ — stages in /tmp/ and outputs to $WORK/veradroid-mini/.
 #
 # Builds:
 #   veradroid-mini-legacy-<ver>.tar.gz (+ .sha256)
@@ -18,11 +18,11 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 VER=${1:-0.1.0}
 MINI_BUILD=${MINI_BUILD:-0.2.2}
-OUT_DIR="${3:-${OUT_DIR:-./out}}"
-ROOTFS_A7=${ROOTFS_A7:-${2:-$OUT_DIR/veradroid-mini-rootfs-a7.tar.gz}}
-ROOTFS_A9=${ROOTFS_A9:-${4:-$OUT_DIR/veradroid-mini-rootfs-a9.tar.gz}}
-ROOTFS_K49=${ROOTFS_K49:-${5:-$OUT_DIR/veradroid-mini-rootfs-k49.tar.gz}}
-RELEASES_DIR="${RELEASES_DIR:-./releases}"
+ROOTFS_A7=${ROOTFS_A7:-${2:-$WORK/veradroid-mini-rootfs-a7.tar.gz}}
+OUT_DIR=${3:-$WORK/veradroid-mini}
+ROOTFS_A9=${ROOTFS_A9:-${4:-$WORK/veradroid-mini-rootfs-a9.tar.gz}}
+ROOTFS_K49=${ROOTFS_K49:-${5:-$WORK/veradroid-mini-rootfs-k49.tar.gz}}
+RELEASES_DIR=${RELEASES_DIR:-$CLOUD_DIR/releases}
 
 [ -f "$ROOTFS_A9" ] || { echo "ERROR: Cortex-A9 mini rootfs not found: $ROOTFS_A9" >&2; exit 1; }
 [ -f "$ROOTFS_K49" ] || { echo "ERROR: k49 (32-bit binder v7) mini rootfs not found: $ROOTFS_K49" >&2; exit 1; }
@@ -214,6 +214,11 @@ pack_family() { # fam
     if [ -d "$REPO_DIR/host/bin/$_fam" ]; then
         cp -a "$REPO_DIR/host/bin/$_fam/." "$_pkg/bin/"
     fi
+    # Optional Wave 3 native FBInk panel binary (override via VDMINIPANEL_BIN if built externally)
+    if [ -n "${VDMINIPANEL_BIN:-}" ] && [ -f "$VDMINIPANEL_BIN" ]; then
+        cp -f "$VDMINIPANEL_BIN" "$_pkg/bin/vdminipanel"
+        chmod 0755 "$_pkg/bin/vdminipanel"
+    fi
 
     # Copy VeraDroid Mini host runtime, models, and bookshelf entries
     cp -a "$REPO_DIR/host/boot" "$_pkg/boot"
@@ -231,11 +236,25 @@ pack_family() { # fam
     #   k49:    Cortex-A7/A53 + 32-bit binder v7 (pw5/kt5/kt6/ks)
     #   pw6:    Cortex-A53 + 64-bit binder v8
     case "$_fam" in
-        legacy) cp -f "$ROOTFS_A9" "$_pkg/veradroid-mini-rootfs.tar.gz" ;;
-        k49)    cp -f "$ROOTFS_K49" "$_pkg/veradroid-mini-rootfs.tar.gz" ;;
-        pw6)    cp -f "$ROOTFS_A7" "$_pkg/veradroid-mini-rootfs.tar.gz" ;;
+        legacy) _src_rootfs="$ROOTFS_A9" ;;
+        k49)    _src_rootfs="$ROOTFS_K49" ;;
+        pw6)    _src_rootfs="$ROOTFS_A7" ;;
         *)      echo "ERROR: unknown family $_fam" >&2; exit 1 ;;
     esac
+    if [ "${PACK_SQUASHFS:-0}" = 1 ] && command -v mksquashfs >/dev/null 2>&1; then
+        _sq_comp=gzip32
+        echo "[pack-mini] building $_sq_comp SquashFS system.sqsh for $_fam..."
+        sh "$SCRIPT_DIR/mk-mini-squashfs.sh" "$_src_rootfs" "$_pkg/system.sqsh" "$_sq_comp"
+        chmod 0644 "$_pkg/system.sqsh"
+        _skel="$_work/skel"
+        rm -rf "$_skel" && mkdir -p "$_skel"
+        nice -n 12 tar -xzf "$_src_rootfs" -C "$_skel" --exclude='system/*' --exclude='./system/*'
+        mkdir -p "$_skel/system"
+        nice -n 12 tar -czf "$_pkg/veradroid-mini-rootfs.tar.gz" -C "$_skel" .
+        rm -rf "$_skel"
+    else
+        cp -f "$_src_rootfs" "$_pkg/veradroid-mini-rootfs.tar.gz"
+    fi
 
     # Stamp version, build, and manifest
     printf '%s\n' "$VER" > "$_pkg/version"

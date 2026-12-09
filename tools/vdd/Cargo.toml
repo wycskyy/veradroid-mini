@@ -1,0 +1,13 @@
+[package]
+name = "vdd"
+version = "0.2.0"
+edition = "2021"
+description = "VeraDroid Unified Host Daemon (Phase 2: zero-fork cmd FIFO + /proc watchdog + LMK + vdkeep + idle monitor)"
+license = "GPL-3.0-or-later"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false

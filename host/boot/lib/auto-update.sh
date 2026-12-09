@@ -188,7 +188,7 @@ au_kmod_mine() {
         done
     fi
     [ -n "$aks" ] || return 0
-    # 0.8.14 起包里有 kmod/kmod.files（套件由哪些文件组成，tools/nas/kmod-ids.sh）：只算列出的文件，套件目录里多出来的文件不改变编号。
+    # 0.8.14 起包里有 kmod/kmod.files（套件由哪些文件组成，tools/build/kmod-ids.sh）：只算列出的文件，套件目录里多出来的文件不改变编号。
     # 没有这个文件（0.8.13 装的）就算目录里的全部文件，和 0.8.13 一样（打包时保证两种算法结果相同）。
     if [ -f "$VD/kmod/kmod.files" ]; then
         echo "${aks#$VD/kmod/}=$(cd "$VD" && awk -v p="${aks#$VD/}/" 'index($0, p) == 1 && index(substr($0, length(p) + 1), "/") == 0' kmod/kmod.files | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)"
@@ -246,7 +246,7 @@ while :; do
     # 只往新版本更新：本地版本更新（比如用离线包装了新版）时绝不降级（KT6 模拟器实测 0.25 被拉回 0.24）
     # 只在模拟器上验证过的机型（$VD/tested = emulator-only）：内核模块（binder / uinput / zram）换了的更新绝不在后台悄悄装，
     # 要用户自己再点一次“VeraDroid 安装（实验机型）”（会再看到警告并确认）。模块没变（kmod 编号相同）的更新照常自动装。
-    # 0.8.13 起：元数据里有每个套件的编号（"kmodsets"，tools/nas/pack-legacy.sh）时只看这台机器加载的那一套变没变（au_kmod_mine）；
+    # 0.8.13 起：元数据里有每个套件的编号（"kmodsets"，tools/build/pack-legacy.sh）时只看这台机器加载的那一套变没变（au_kmod_mine）；
     # 没有，或认不出这台机器用哪一套时，照旧比整体编号（"kmod" 和 $VD/kmod.id，0.8.12 及以前的更新程序只会比这个）。
     au_emuonly=0
     [ "$(cat "$VD/tested" 2>/dev/null)" = emulator-only ] && au_emuonly=1
@@ -305,6 +305,13 @@ while :; do
     if [ "$after" != "$new" ]; then
         echo "$(date) auto update stopped: version state $after != $new" >> "$LOG"
         exit 1
+    fi
+    # Clean stale OTA / Android temp staging files so repeated updates never bloat /data
+    rm -f /mnt/base-us/veradroid-mini/state/ota-*.tar.gz 2>/dev/null || true
+    [ -d /mnt/base-us/veradroid-mini/tmp ] && rm -rf /mnt/base-us/veradroid-mini/tmp/* 2>/dev/null || true
+    if [ -d /mnt/veradroid-mini/data ]; then
+        rm -rf /mnt/veradroid-mini/data/app/vmdl*.tmp 2>/dev/null || true
+        rm -f /mnt/veradroid-mini/data/local/tmp/*.apk /mnt/veradroid-mini/data/local/tmp/*.tar.gz /mnt/veradroid-mini/data/local/tmp/aot-*.tar.gz 2>/dev/null || true
     fi
     sleep 21600
 done

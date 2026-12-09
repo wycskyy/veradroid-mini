@@ -7,6 +7,16 @@
 
 MINI_DIAG_URL="https://veradroid.wenjin.jp/api/diag/upload"
 
+# 诊断上传只发匿名 ID：保留前 6 位（机型代码，用来认机型），其余换成加盐哈希。以前直接发完整序列号（2026-12-07 审计）
+vd_diag_anon_id() {
+    _va_r=$1
+    case "$_va_r" in ''|unknown|mini-unknown) printf '%s\n' "$_va_r"; return 0 ;; esac
+    [ "${#_va_r}" -le 8 ] && { printf '%s\n' "$_va_r"; return 0; }
+    _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | sha256sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=$(printf 'veradroid-diag:%s' "$_va_r" | md5sum 2>/dev/null | cut -c1-10)
+    [ -n "$_va_h" ] || _va_h=x
+    printf '%s%s\n' "$(printf '%s' "$_va_r" | cut -c1-6)" "$_va_h"
+}
 mini_diag_write_res() {
     [ -n "${X:-}" ] && [ -d "$X/ctl" ] || return 0
     _md_tmp="$X/ctl/diag.res.tmp.$$"
@@ -115,7 +125,7 @@ mini_diag_upload() {
     _md_model=$(printf 'mini-%s' "$_md_subm" | tr -cd 'A-Za-z0-9_.-' | cut -c1-32)
     [ -n "$_md_model" ] || _md_model="mini-unknown"
 
-    _md_ver=$(cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo "0.1.0")
+    _md_ver=$(cat "$VD/build" 2>/dev/null || cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo "0.1.0")   # build（0.4.x）优先
     _md_ver=$(printf '%s' "$_md_ver" | tr -cd 'A-Za-z0-9_.-' | cut -c1-32)
     [ -n "$_md_ver" ] || _md_ver="0.1.0"
 
@@ -125,6 +135,7 @@ mini_diag_upload() {
         _md_did=$(cut -c1-16 /proc/usid 2>/dev/null | tr -cd 'A-Za-z0-9._-')
     fi
     [ -n "$_md_did" ] || _md_did="mini-unknown"
+    _md_did=$(vd_diag_anon_id "$_md_did")
 
     # Optional network.conf overrides
     _md_co=""

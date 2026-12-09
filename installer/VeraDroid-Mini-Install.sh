@@ -12,8 +12,8 @@ trap '' PIPE
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 export PATH
 
-lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
-trap 'lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true' EXIT
+lipc-set-prop -i com.lab126.powerd preventScreenSaver 1 2>/dev/null || lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
+trap 'lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 2>/dev/null || lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true' EXIT
 
 VD=/mnt/base-us/veradroid-mini
 DOC=/mnt/us/documents

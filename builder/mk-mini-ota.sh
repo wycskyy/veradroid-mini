@@ -32,15 +32,30 @@ mkdir -p "$OUT_DIR" "$STAGE/entries"
 cp -a "$REPO_DIR/host/boot" "$STAGE/boot"
 cp -a "$REPO_DIR/host/models" "$STAGE/models"
 cp -f "$REPO_DIR/host/entries/VeraDroid-Mini.sh" "$STAGE/entries/VeraDroid-Mini.sh"
+if [ -f "$REPO_DIR/host/bin/vdprefetch" ]; then
+    mkdir -p "$STAGE/bin"
+    cp -f "$REPO_DIR/host/bin/vdprefetch" "$STAGE/bin/vdprefetch"
+fi
+if [ -n "${VDMINIPANEL_BIN:-}" ] && [ -f "$VDMINIPANEL_BIN" ]; then
+    mkdir -p "$STAGE/bin"
+    cp -f "$VDMINIPANEL_BIN" "$STAGE/bin/vdminipanel"
+elif [ -f "$REPO_DIR/host/bin/vdminipanel" ]; then
+    mkdir -p "$STAGE/bin"
+    cp -f "$REPO_DIR/host/bin/vdminipanel" "$STAGE/bin/vdminipanel"
+fi
 
 find "$STAGE" \( -name '.DS_Store' -o -name '._*' -o -name '*.rej' -o -name '*.orig' \) -delete
 find "$STAGE" -type d -exec chmod 0755 {} +
 find "$STAGE" -type f -exec chmod 0644 {} +
-chmod 0755 "$STAGE/boot/"*.sh "$STAGE/boot/direct-boot/"*.sh "$STAGE/entries/VeraDroid-Mini.sh" 2>/dev/null || true
+chmod 0755 "$STAGE/boot/"*.sh "$STAGE/boot/direct-boot/"*.sh "$STAGE/entries/VeraDroid-Mini.sh" "$STAGE/bin/"* 2>/dev/null || true
 [ -f "$STAGE/boot/lib/auto-update.sh" ] && chmod 0755 "$STAGE/boot/lib/auto-update.sh"
 
 BOOT_TGZ="$OUT_DIR/veradroid-mini-boot.tgz"
-COPYFILE_DISABLE=1 tar -czf "$BOOT_TGZ.tmp" -C "$STAGE" boot models entries
+if [ -d "$STAGE/bin" ]; then
+    COPYFILE_DISABLE=1 tar -czf "$BOOT_TGZ.tmp" -C "$STAGE" boot models entries bin
+else
+    COPYFILE_DISABLE=1 tar -czf "$BOOT_TGZ.tmp" -C "$STAGE" boot models entries
+fi
 gzip -t "$BOOT_TGZ.tmp"
 mv -f "$BOOT_TGZ.tmp" "$BOOT_TGZ"
 chmod 0644 "$BOOT_TGZ"

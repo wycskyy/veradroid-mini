@@ -70,13 +70,21 @@ run_action() {
         ''|none) ;;
         back|home|panel|switch|appopt)
             # appopt：桌面马上打开一个页面，本身就是反馈；牌子的字库里没有“显示优化”这几个字，只在没有响应时提示
-            case "$1" in back) hint back "BACK|返回" ;; home) hint home "HOME|桌面" ;; panel) hint panel "PANEL|面板" ;; switch) hint switch "SWITCH APPS|切换" ;; esac
+            case "$1" in back) hint back "BACK|返回" ;; home) hint home "HOME|桌面" ;; switch) hint switch "SWITCH APPS|切换" ;; esac
             # 每次都写一个新文件再改名（inotify 的 MOVED_TO，桌面每次都收得到）。以前是 touch：文件已经在的话（开机时桌面还没开始听、
             # 桌面进程被杀重启的那几秒里做了手势）touch 只改时间、桌面收不到事件，文件就一直留着，之后每次下划都是“没有响应”，
-            # 直到重启 VeraDroid（用户诊断 0000604240E8-20261120：开机时下划了一次，之后一整天应用里拉不出面板）。
+            # 直到重启 VeraDroid（用户诊断-20261120：开机时下划了一次，之后一整天应用里拉不出面板）。
             # 临时文件名以点开头：HostService 只认 act.*，不会把临时文件当手势吃掉；带 $$：连着两次手势不抢同一个临时文件
             if [ "$1" = panel ]; then
+                # 面板一律走宿主命令通道（cmd.sh panel -> native_panel_enabled ? native_panel_open : android_panel_open）。
+                # 以前 vdd 活着就把 panel 写给 vdd.cmd：vdd 不看 NATIVE_PANEL 开关就起原生面板，也不建 ctl/sleep（显示桥照样往上画
+                # Android 帧 = 面板空白 / 被盖掉）、grab 失败不回退 Java 面板（2026-12-07 审计；群反馈“下拉面板空白、拉不出来”）。
                 send panel
+                _np=
+                [ -r "$X/native-panel" ] && read -r _np < "$X/native-panel" 2>/dev/null
+                [ -n "$_np" ] || { [ -r "$SYS/native-panel" ] && read -r _np < "$SYS/native-panel" 2>/dev/null; }
+                [ -n "$_np" ] || _np=${NATIVE_PANEL:-${MINI_NATIVE_PANEL:-0}}
+                [ "$_np" = 1 ] || ( hint panel "PANEL|面板" ) </dev/null >/dev/null 2>&1 &
             else
                 : > $X/ctl/.act.$1.$$ && mv -f $X/ctl/.act.$1.$$ $X/ctl/act.$1; watch_ctl act.$1
             fi ;;
@@ -142,7 +150,7 @@ case "$1" in
     clear)  POS=t; run_action "${G_TWO_TAP_ACT:-clear}" ;;      # 双指轻点（veradroid-input 固定发 clear）
     invert) POS=t; run_action "${G_TWO_LONG_ACT:-invert}" ;;    # 双指长按 2 秒（固定发 invert）
     light)  POS=l; step flIntensity "$2" ;;                     # 左半屏上下滑
-    warmth) POS=r; step currentAmberLevel "$2" ;;               # 右半屏上下滑
+    warmth) [ "${HAS_WARMTH:-1}" = 0 ] && exit 0; POS=r; step currentAmberLevel "$2" ;;   # 右半屏上下滑（单冷光机型禁用）
     panel)  POS=t; run_action panel ;;
     tl) POS=tl; run_action "${G_TL:-none}" ;;
     tr) POS=tr; run_action "${G_TR:-none}" ;;
@@ -152,6 +160,7 @@ case "$1" in
     hint)   case "$2" in back) POS=b; hint back "BACK|返回" ;; esac ;;   # 底边上滑 / 双指左右滑：返回键已经由 veradroid-input 发出
     auto-rotate-0|auto-rotate-90|auto-rotate-180|auto-rotate-270)
             send "rotate ${1#auto-rotate-}" ;;
-    poke)   touch $W/lastinput 2>/dev/null   # 最近一次触摸（后台预编译据此判断“有人在用”，compile.sh）
+    poke)   [ -f "$X/ctl/sleep" ] || [ -f "$W/saver_frozen" ] && exit 0
+            touch $W/lastinput 2>/dev/null   # 最近一次触摸（后台预编译据此判断“有人在用”，compile.sh）
             lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
 esac

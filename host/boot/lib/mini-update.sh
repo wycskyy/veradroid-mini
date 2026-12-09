@@ -18,6 +18,7 @@
 MINI_UPDATE_MANIFEST_URL="https://veradroid.wenjin.jp/static/mini-latest.json"
 
 mini_update_write_res() {
+    [ -n "${MU_QUIET:-}" ] && return 0     # 开机后台同步 AOT（weread_aot_autosync）不动面板上的“检查更新”结果
     [ -n "${X:-}" ] && [ -d "$X/ctl" ] || return 0
     _mu_rtmp="$X/ctl/mini-update.result.tmp.$$"
     printf '%s\n' "$1" > "$_mu_rtmp" 2>/dev/null \
@@ -43,7 +44,7 @@ _mu_valid_sha256() {
 
 _mu_valid_url() {
     case "$1" in
-        https://veradroid.wenjin.jp/*)
+        https://veradroid.wenjin.jp/*|https://dl.wenjin.jp/*)
             case "$1" in
                 *[!A-Za-z0-9._:/?%=-]*) return 1 ;;
                 *) return 0 ;;
@@ -52,34 +53,344 @@ _mu_valid_url() {
     esac
 }
 
-_mu_fetch() { # url out max_time
-    _mf_url=$1
-    _mf_out=$2
-    _mf_mt=${3:-30}
-    rm -f "$_mf_out" 2>/dev/null || true
+_mu_fetch_one() { # url out max_time max_tries
+    _mfo_url=$1
+    _mfo_out=$2
+    _mfo_mt=${3:-60}
+    _mfo_max=${4:-4}
+    _mfo_part="${_mfo_out}.part"
+    _mfo_cont=""
+    [ "$_mfo_mt" -gt 120 ] 2>/dev/null && _mfo_cont="-C -"
     if command -v curl >/dev/null 2>&1; then
-        _mf_try=0
-        while [ "$_mf_try" -lt 2 ]; do
-            _mf_try=$((_mf_try + 1))
-            _mf_rc=0
-            curl $_mu_co $_mu_insec -fsSL --connect-timeout 10 --max-time "$_mf_mt" \
-                "$_mf_url" -o "$_mf_out" >/dev/null 2>&1 || _mf_rc=$?
-            if [ "$_mf_rc" = 0 ] && [ -s "$_mf_out" ]; then
-                return 0
+        _mfo_try=0
+        while [ "$_mfo_try" -lt "$_mfo_max" ]; do
+            _mfo_try=$((_mfo_try + 1))
+            _mfo_rc=0
+            [ -n "$_mfo_cont" ] || rm -f "$_mfo_part" 2>/dev/null || true
+            curl -4 --http1.1 $_mu_co $_mu_insec -fsSL $_mfo_cont \
+                --speed-time 20 --speed-limit 2048 \
+                --connect-timeout 10 --max-time "$_mfo_mt" \
+                --retry 2 --retry-delay 2 \
+                "$_mfo_url" -o "$_mfo_part" >/dev/null 2>&1 || _mfo_rc=$?
+            if [ "$_mfo_rc" = 0 ] && [ -s "$_mfo_part" ]; then
+                mv -f "$_mfo_part" "$_mfo_out" 2>/dev/null && return 0
+                rm -f "$_mfo_part" "$_mfo_out" 2>/dev/null || true
+                return 1
             fi
-            rm -f "$_mf_out" 2>/dev/null || true
-            if { [ "$_mf_rc" = 60 ] || [ "$_mf_rc" = 77 ]; } && [ -z "$_mu_insec" ]; then
-                _mu_insec="-k"
-                continue
-            fi
-            [ "$_mf_try" -lt 2 ] && sleep 1
+            type t >/dev/null 2>&1 && t "mini-update: fetch try $_mfo_try/$_mfo_max failed (rc=$_mfo_rc) $_mfo_url"
+            case "$_mfo_rc" in
+                35|51|58|60|77)
+                    if [ -z "$_mu_insec" ]; then
+                        _mu_insec="-k"
+                        _mfo_try=$((_mfo_try - 1))
+                        continue
+                    fi
+                    ;;
+                33)
+                    rm -f "$_mfo_part" 2>/dev/null || true
+                    sleep 1
+                    continue
+                    ;;
+                22)
+                    if [ -n "$_mfo_cont" ] && [ -s "$_mfo_part" ]; then
+                        rm -f "$_mfo_part" 2>/dev/null || true
+                        sleep 1
+                        continue
+                    fi
+                    rm -f "$_mfo_part" 2>/dev/null || true
+                    return 1
+                    ;;
+                7|18|28|52|55|56)
+                    ;;
+                *)
+                    rm -f "$_mfo_part" 2>/dev/null || true
+                    ;;
+            esac
+            [ "$_mfo_try" -lt "$_mfo_max" ] && sleep 2
         done
+        rm -f "$_mfo_part" 2>/dev/null || true
         return 1
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T "$_mf_mt" -O "$_mf_out" "$_mf_url" >/dev/null 2>&1 && [ -s "$_mf_out" ]
-        return $?
+        if wget -q -T "$_mfo_mt" -O "$_mfo_out" "$_mfo_url" >/dev/null 2>&1 && [ -s "$_mfo_out" ]; then
+            return 0
+        fi
+        rm -f "$_mfo_out" 2>/dev/null || true
+        if wget --no-check-certificate -q -T "$_mfo_mt" -O "$_mfo_out" "$_mfo_url" >/dev/null 2>&1 && [ -s "$_mfo_out" ]; then
+            return 0
+        fi
+        rm -f "$_mfo_out" 2>/dev/null || true
+        return 1
     fi
     return 1
+}
+
+_mu_fetch() { # url out max_time — tries dl.wenjin.jp mirror first, immediately fails over to veradroid.wenjin.jp on 404/error
+    _mf_url=$1
+    _mf_out=$2
+    _mf_mt=${3:-60}
+    rm -f "$_mf_out" "${_mf_out}.part" 2>/dev/null || true
+    case "$_mf_url" in
+        https://veradroid.wenjin.jp/*)
+            _mf_mir="https://dl.wenjin.jp/${_mf_url#https://veradroid.wenjin.jp/}"
+            _mu_fetch_one "$_mf_mir" "$_mf_out" "$_mf_mt" 2 && return 0
+            rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
+            _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 4 && return 0
+            ;;
+        https://dl.wenjin.jp/*)
+            _mf_orig="https://veradroid.wenjin.jp/${_mf_url#https://dl.wenjin.jp/}"
+            _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 2 && return 0
+            rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
+            _mu_fetch_one "$_mf_orig" "$_mf_out" "$_mf_mt" 4 && return 0
+            ;;
+        *)
+            _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 4 && return 0
+            ;;
+    esac
+    rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
+    return 1
+}
+
+# Optional SHA256-verified system.sqsh OTA delivery: downloads atomically to $SYS/system.sqsh.new
+# (via dl.wenjin.jp mirror-first with -C - resume) and swaps on next boot in squashfs.sh before sqsh_mount.
+mini_update_sync_sqsh() { # manifest_path
+    _ms_man=$1
+    [ -r "$_ms_man" ] || return 0
+    [ -f "$SYS/system.sqsh" ] || return 0
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    case "$(uname -r)" in
+        3.*|4.1.*) _ms_fam=legacy ;;
+        4.9.*)     _ms_fam=k49 ;;
+        5.*)       _ms_fam=pw6 ;;
+        *)         _ms_fam=k49 ;;
+    esac
+    _ms_url=$(_mu_json_get "sqsh_${_ms_fam}_url" "$_ms_man")
+    _ms_sha=$(_mu_json_get "sqsh_${_ms_fam}_sha256" "$_ms_man" | tr 'A-Z' 'a-z')
+    _mu_valid_url "$_ms_url" && _mu_valid_sha256 "$_ms_sha" || return 0
+
+    _ms_cur=$(head -n 1 "$SYS/.sqsh.sha256" 2>/dev/null | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z')
+    if [ -z "$_ms_cur" ]; then
+        _ms_cur=$(_mu_sha256 "$SYS/system.sqsh")
+        [ -n "$_ms_cur" ] && printf '%s\n' "$_ms_cur" > "$SYS/.sqsh.sha256" 2>/dev/null || true
+    fi
+    [ "$_ms_cur" = "$_ms_sha" ] && return 0
+    if [ -s "$SYS/system.sqsh.new" ] && [ "$(head -n 1 "$SYS/system.sqsh.new.sha256" 2>/dev/null | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z')" = "$_ms_sha" ]; then
+        return 0
+    fi
+
+    _ms_free_kb=$(df -k "$SYS" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
+    if [ "${_ms_free_kb:-0}" -lt 122880 ] 2>/dev/null; then
+        type t >/dev/null 2>&1 && t "mini-update: skip system.sqsh OTA (low space: ${_ms_free_kb}KB < 122880KB)"
+        return 0
+    fi
+
+    mini_update_write_res "RUN|正在下载系统镜像优化包 (system.sqsh)..."
+    _ms_dst="$SYS/system.sqsh.new"
+    rm -f "$_ms_dst" "${_ms_dst}.sha256" 2>/dev/null || true
+    if ! _mu_fetch "$_ms_url" "$_ms_dst" 600; then
+        rm -f "$_ms_dst" "${_ms_dst}.part" 2>/dev/null || true
+        type t >/dev/null 2>&1 && t "mini-update: system.sqsh OTA fetch skipped (network)"
+        return 0
+    fi
+    _ms_got=$(_mu_sha256 "$_ms_dst")
+    if [ "$_ms_got" != "$_ms_sha" ]; then
+        rm -f "$_ms_dst" "${_ms_dst}.part" 2>/dev/null || true
+        type t >/dev/null 2>&1 && t "mini-update: system.sqsh sha256 mismatch (got=$_ms_got want=$_ms_sha)"
+        return 0
+    fi
+    printf '%s\n' "$_ms_sha" > "${_ms_dst}.sha256" 2>/dev/null || true
+    [ -n "${W:-}" ] && [ -d "$W" ] && touch "$W/update.pending" 2>/dev/null || true
+    type t >/dev/null 2>&1 && t "mini-update: staged verified system.sqsh.new ($_ms_fam, ${_ms_sha%????????????????????????????????????????????????????????}) for next boot"
+    return 0
+}
+
+# Optional one-time SHA256-verified offline WeRead AOT (base.odex + base.art) OTA delivery.
+# Runs non-fatally: skips in 0ms if already seeded, if WeRead APK/boot.art SHA256 doesn't match,
+# or if free space is tight. Never fails the main system update.
+# 每个跳过原因都记一行（以前全是静默 return：现场日志里一条 AOT 记录都没有，查不出 2.1.2 为什么从没装上）
+_ma_skip() { _ma_why=$1; type t >/dev/null 2>&1 && t "weread-aot-sync: $1"; return 0; }
+mini_update_sync_aot() { # manifest_path tmp_dir
+    _ma_man=$1
+    _ma_tmp=$2
+    _ma_done=; _ma_why=
+    [ -r "$_ma_man" ] || { _ma_skip "no manifest"; return 0; }
+    command -v sha256sum >/dev/null 2>&1 || { _ma_skip "no sha256sum"; return 0; }
+    _ma_boot="${R:-$SYS/rootfs}/system/framework/arm/boot.art"
+    [ -r "$_ma_boot" ] || { _ma_skip "boot.art not readable ($_ma_boot)"; return 0; }
+
+    _ma_app=""
+    if type app_dir >/dev/null 2>&1; then
+        _ma_ad=$(app_dir com.tencent.weread.eink 2>/dev/null || true)
+        [ -n "$_ma_ad" ] && [ -f "$SYS/data/app/$_ma_ad/base.apk" ] && _ma_app="$SYS/data/app/$_ma_ad"
+    fi
+    if [ -z "$_ma_app" ]; then
+        for _ma_c in "$SYS/data/app/com.tencent.weread.eink"-*; do
+            [ -f "$_ma_c/base.apk" ] && { _ma_app=$_ma_c; break; }
+        done
+    fi
+    [ -n "$_ma_app" ] || { _ma_skip "WeRead not installed"; return 0; }
+    # Offline AOT base.odex encodes --dex-location=/data/app/<pkg>-1/base.apk; skip non-1 install dirs
+    # 重装 / 升级后会落在 -2：云端另有按 -2 路径编的一套（清单 key 带 _d2），没有就跳过
+    case "$_ma_app" in
+        *-1) _ma_sfx= ;;
+        *-2) _ma_sfx=_d2 ;;
+        *) _ma_skip "install dir ${_ma_app##*/} is neither -1 nor -2 (left to the local compile)"; return 0 ;;
+    esac
+
+    _ma_oat="$_ma_app/oat/arm"
+    _ma_cur_sz=0
+    [ -f "$_ma_oat/base.odex" ] && _ma_cur_sz=$(wc -c < "$_ma_oat/base.odex" 2>/dev/null | tr -d ' ')
+    _ma_cur_flt=""
+    [ -f "$_ma_oat/base.odex" ] && _ma_cur_flt=$(dd if="$_ma_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
+    # Already has a full pre-compiled odex (>= 30 MiB, compiled filter) + app image -> skip immediately
+    case "$_ma_cur_flt" in
+        speed-profile|speed|everything|space)
+            if [ "${_ma_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && [ -s "$_ma_oat/base.art" ]; then
+                _ma_why=compiled; return 0
+            fi ;;
+    esac
+
+    _ma_apk_sha=$(_mu_sha256 "$_ma_app/base.apk")
+    [ -n "$_ma_apk_sha" ] || { _ma_skip "base.apk unreadable"; return 0; }
+    _ma_tag=""
+    for _ma_t in 197 212; do
+        _ma_msha=$(_mu_json_get "aot_${_ma_t}_apk_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+        if [ -n "$_ma_msha" ] && [ "$_ma_msha" = "$_ma_apk_sha" ]; then
+            _ma_tag=$_ma_t
+            break
+        fi
+    done
+    [ -n "$_ma_tag" ] || { _ma_skip "base.apk ${_ma_apk_sha%${_ma_apk_sha#????????}} is not a build we have AOT for (left to the local compile)"; return 0; }
+
+    case "$(uname -r)" in
+        3.*|4.1.*) _ma_fam=legacy ;;
+        4.9.*)     _ma_fam=k49 ;;
+        5.*)       _ma_fam=pw6 ;;
+        *)         _ma_fam=k49 ;;
+    esac
+    _ma_url=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_url" "$_ma_man")
+    _ma_sha=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+    _mu_valid_url "$_ma_url" && _mu_valid_sha256 "$_ma_sha" || { _ma_skip "manifest has no aot_${_ma_tag}_${_ma_fam}${_ma_sfx} (install dir ${_ma_app##*/})"; return 0; }
+
+    # Require enough free space on $SYS/data before downloading
+    _ma_need_kb=65536
+    [ "$_ma_tag" = "212" ] && _ma_need_kb=204800
+    _ma_free_kb=$(df -k "$SYS/data" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
+    if [ "${_ma_free_kb:-0}" -lt "$_ma_need_kb" ] 2>/dev/null; then
+        _ma_skip "skip AOT $_ma_tag/$_ma_fam (low space: ${_ma_free_kb}KB < ${_ma_need_kb}KB)"
+        return 0
+    fi
+
+    mini_update_write_res "RUN|正在下载微信读书加速包 (AOT)..."
+    _ma_tgz="$_ma_tmp/weread-aot-${_ma_tag}-${_ma_fam}.tar.gz"
+    if ! _mu_fetch "$_ma_url" "$_ma_tgz" 240; then
+        _ma_skip "AOT fetch failed (network or no room in $_ma_tmp)"; _ma_why=network
+        return 0
+    fi
+    _ma_got=$(_mu_sha256 "$_ma_tgz")
+    if [ "$_ma_got" != "$_ma_sha" ]; then
+        rm -f "$_ma_tgz" 2>/dev/null || true
+        type t >/dev/null 2>&1 && t "mini-update: AOT sha256 mismatch (got=$_ma_got want=$_ma_sha)"
+        return 0
+    fi
+
+    _ma_ext="$_ma_tmp/aot-ext"
+    rm -rf "$_ma_ext" 2>/dev/null || true
+    mkdir -p "$_ma_ext" 2>/dev/null || return 0
+    if ! tar -xzf "$_ma_tgz" -C "$_ma_ext" meta.txt 2>/dev/null || [ ! -r "$_ma_ext/meta.txt" ]; then
+        rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true
+        return 0
+    fi
+    _ma_want_boot=""; _ma_want_apk=""
+    while IFS='=' read -r _ma_k _ma_v || [ -n "$_ma_k" ]; do
+        case "$_ma_k" in
+            boot_art_sha256) _ma_want_boot=$(printf '%s' "$_ma_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
+            apk_sha256)      _ma_want_apk=$(printf '%s' "$_ma_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
+        esac
+    done < "$_ma_ext/meta.txt"
+    _ma_boot_sha=$(_mu_sha256 "$_ma_boot")
+    if [ "$_ma_want_boot" != "$_ma_boot_sha" ] || [ "$_ma_want_apk" != "$_ma_apk_sha" ]; then
+        rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true
+        _ma_skip "skip AOT $_ma_tag/$_ma_fam (boot.art or apk sha mismatch)"
+        return 0
+    fi
+
+    mini_update_write_res "RUN|正在写入微信读书加速包..."
+    # 正在跑的本地 dex2oat（compile.sh）先停掉，免得它晚一步写完、把装好的 AOT 又盖回 verify-at-runtime
+    type compile_preempt_pkg >/dev/null 2>&1 && compile_preempt_pkg com.tencent.weread.eink >/dev/null 2>&1 || true
+    mkdir -p "$_ma_oat" 2>/dev/null || { rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true; return 0; }
+    chmod 755 "$_ma_app/oat" "$_ma_oat" 2>/dev/null || true
+    chown 1000:1000 "$_ma_app/oat" "$_ma_oat" 2>/dev/null || true
+    if tar -xOzf "$_ma_tgz" base.odex > "$_ma_oat/base.odex.tmp.$$" 2>/dev/null \
+        && tar -xOzf "$_ma_tgz" base.art > "$_ma_oat/base.art.tmp.$$" 2>/dev/null \
+        && [ -s "$_ma_oat/base.odex.tmp.$$" ] && [ -s "$_ma_oat/base.art.tmp.$$" ] \
+        && chmod 644 "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null \
+        && { chown 1000:1000 "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null || true; } \
+        && mv -f "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.odex" 2>/dev/null \
+        && mv -f "$_ma_oat/base.art.tmp.$$" "$_ma_oat/base.art" 2>/dev/null; then
+        [ -n "${W:-}" ] && {
+            [ -f "$W/compile.queue" ] && sed -i "/^com\.tencent\.weread\.eink\( \|\$\)/d" "$W/compile.queue" 2>/dev/null || true
+            rm -f "$W/compile.nocode.com.tencent.weread.eink" 2>/dev/null || true
+        }
+        _ma_done=1
+        type t >/dev/null 2>&1 && t "mini-update: installed OTA AOT $_ma_tag/$_ma_fam into $_ma_oat"
+    else
+        rm -f "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null || true
+        type t >/dev/null 2>&1 && t "mini-update: failed to install OTA AOT $_ma_tag/$_ma_fam (cleaned)"
+    fi
+    rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true
+    return 0
+}
+
+# 开机后自动装微信读书的云端 AOT。以前只有用户在面板里手动“检查更新”才会装（自动更新 auto-update.sh 只看 bootstrap-mini.json），
+# 4.1 内核的 2.1.2 用户几乎没人装上：微信读书一直解释执行，冷启动主线程卡 >10 秒，TIME_TICK 判 ANR、hide_error_dialogs 下直接被杀。
+# 下载放 Kindle 的存储（/mnt/base-us），不放 /tmp（tmpfs 太小，2.1.2 的包 60 MB）。成功 / 确定装不了（版本不对、目录不对）都记下，
+# 6 小时内不再试；只有网络失败下次开机还会试。低优先级、单独一把锁，和手动“检查更新”互不干扰。
+weread_aot_autosync() {
+    _was_st="$SYS/data/.weread-aot-sync.ts"
+    _was_now=$(date +%s 2>/dev/null || echo 0)
+    _was_prev=$(cat "$_was_st" 2>/dev/null | tr -cd '0-9')
+    if [ -n "$_was_prev" ] && [ "$_was_now" -gt "$_was_prev" ] 2>/dev/null && [ $((_was_now - _was_prev)) -lt 21600 ]; then return 0; fi
+    _was_lock=/tmp/weread-aot-sync.lock
+    mkdir "$_was_lock" 2>/dev/null || return 0
+    [ -d /tmp/mini-upd.lock ] && { rm -rf "$_was_lock"; return 0; }   # 手动更新正在跑，它自己会同步 AOT
+    # 自己的目录：$VD/tmp/* 会被 ota_temp_cleanup（afterboot）和自动更新整个清掉，下到一半目录没了 curl 报 23（模拟器实测）
+    _was_tmp=/mnt/base-us/veradroid-mini/aot-dl/weread-aot.$$
+    rm -rf /mnt/base-us/veradroid-mini/aot-dl 2>/dev/null
+    mkdir -p "$_was_tmp" 2>/dev/null || { rm -rf "$_was_lock"; return 0; }
+    _mu_co=""; _mu_insec=""; _was_net=
+    if _mu_fetch "$MINI_UPDATE_MANIFEST_URL" "$_was_tmp/mini-latest.json" 30; then
+        MU_QUIET=1 mini_update_sync_aot "$_was_tmp/mini-latest.json" "$_was_tmp"
+        if [ "$_ma_why" = network ]; then _was_net=1; else echo "$_was_now" > "$_was_st" 2>/dev/null; fi
+    else
+        _was_net=1
+    fi
+    # 网络不通（刚开机 Wi-Fi 还没连上很常见）：10 分钟后本次开机里再试，最多 3 次（weread_aot_autosync_tick 看 $W/weread.aot.sync.retry）
+    if [ -n "$_was_net" ]; then
+        _was_n=$(cut -d' ' -f2 "$W/weread.aot.sync.retry" 2>/dev/null | tr -cd '0-9'); _was_n=$(( ${_was_n:-0} + 1 ))
+        if [ "$_was_n" -lt 3 ]; then
+            echo "$(( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0) + 600 )) $_was_n" > "$W/weread.aot.sync.retry" 2>/dev/null
+            rm -f "$W/weread.aot.sync.started" 2>/dev/null
+            type t >/dev/null 2>&1 && t "weread-aot-sync: no network (${_ma_why:-manifest}), retry $_was_n/2 in 10 min"
+        else
+            type t >/dev/null 2>&1 && t "weread-aot-sync: no network after 3 tries, next boot"
+        fi
+    fi
+    rm -rf "$_was_tmp" "$_was_lock" 2>/dev/null
+    return 0
+}
+
+# 看门狗每轮调：开机 2 分钟后、微信读书已装好时，每次开机后台做一次（低优先级）
+weread_aot_autosync_tick() {
+    [ -f "$W/weread.aot.sync.started" ] && return 0
+    [ -f "$W/booted" ] || return 0
+    _wat_r=$(cut -d' ' -f1 "$W/weread.aot.sync.retry" 2>/dev/null | tr -cd '0-9')
+    [ -n "$_wat_r" ] && [ "$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)" -lt "$_wat_r" ] 2>/dev/null && return 0
+    [ -f "$SYS/data/system/packages.list" ] && grep -q '^com.tencent.weread.eink ' "$SYS/data/system/packages.list" 2>/dev/null || return 0
+    _wat_b=$(cat "$W/booted" 2>/dev/null | tr -cd '0-9'); _wat_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    [ -n "$_wat_b" ] && [ $((_wat_up - _wat_b)) -ge 120 ] 2>/dev/null || return 0
+    : > "$W/weread.aot.sync.started"
+    ( read -r _wat_pid _ < /proc/self/stat 2>/dev/null && { renice -n 19 -p "$_wat_pid" >/dev/null 2>&1; ionice -c 3 -p "$_wat_pid" >/dev/null 2>&1; }
+      weread_aot_autosync ) </dev/null >>"$LOG" 2>&1 &
 }
 
 mini_update_run() {
@@ -87,8 +398,9 @@ mini_update_run() {
     if ! mkdir "$_mu_lock" 2>/dev/null; then
         _mu_lpid=$(cat "$_mu_lock/pid" 2>/dev/null || true)
         if [ -n "$_mu_lpid" ] && kill -0 "$_mu_lpid" 2>/dev/null; then
-            mini_update_write_res "ERR|更新正在进行中"
-            return 1
+            # Never overwrite an active update with ERR| (causes false failure toast while the first run succeeds, feedback #48)
+            mini_update_write_res "RUN|更新正在进行中，请稍候..."
+            return 0
         fi
         rm -rf "$_mu_lock" 2>/dev/null || true
         mkdir "$_mu_lock" 2>/dev/null || {
@@ -97,6 +409,8 @@ mini_update_run() {
         }
     fi
     echo "$$" > "$_mu_lock/pid" 2>/dev/null || true
+    # Clear any stale ERR|/OK| immediately so MiniPanelActivity never reads a leftover result within 1s mtime granularity
+    mini_update_write_res "RUN|正在连接更新服务器..."
 
     _mu_tmp="/tmp/mini-upd.$$"
     rm -rf "$_mu_tmp" 2>/dev/null || true
@@ -152,6 +466,8 @@ mini_update_run() {
     # 2. Compare remote build against local $VD/build
     _mu_local=$(head -n 1 "$VD/build" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
     if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ]; then
+        mini_update_sync_sqsh "$_mu_manifest" || true
+        mini_update_sync_aot "$_mu_manifest" "$_mu_tmp" || true
         _mu_cleanup
         mini_update_write_res "OK|uptodate|$_mu_build"
         type t >/dev/null 2>&1 && t "mini-update: already up to date ($_mu_build)"
@@ -178,15 +494,18 @@ mini_update_run() {
     fi
 
     # 4. Download boot bundle + MiniStub.apk
+    mini_update_write_res "RUN|正在下载系统更新包..."
     _mu_boot_tgz="$_mu_tmp/veradroid-mini-boot.tgz"
     _mu_apk="$_mu_tmp/MiniStub.apk"
-    if ! _mu_fetch "$_mu_boot_url" "$_mu_boot_tgz" 60; then
+    # boot 包 / MiniStub 给 600 秒：大于 120 秒 _mu_fetch_one 才开断点续传（-C -）。以前 120 秒、不续传，每次重试都从零开始，
+    # 夜里服务器出口只有几 KB/s 时 3.6 MB 的 boot 包永远下不完，面板一直报“下载系统脚本包失败”（#106 KPW4：实测 7 KB/s）
+    if ! _mu_fetch "$_mu_boot_url" "$_mu_boot_tgz" 600; then
         _mu_cleanup
         mini_update_write_res "ERR|下载系统脚本包失败"
         type t >/dev/null 2>&1 && t "mini-update: failed to download boot bundle"
         return 1
     fi
-    if ! _mu_fetch "$_mu_apk_url" "$_mu_apk" 60; then
+    if ! _mu_fetch "$_mu_apk_url" "$_mu_apk" 600; then
         _mu_cleanup
         mini_update_write_res "ERR|下载 MiniStub 失败"
         type t >/dev/null 2>&1 && t "mini-update: failed to download MiniStub.apk"
@@ -224,9 +543,38 @@ mini_update_run() {
         return 1
     fi
 
-    # 6. Atomically update $VD/boot/ (preserving user mini-config.conf)
+    # 6. Atomically update $VD/boot/ (preserving user mini-config.conf, migrating stale defaults)
+    mini_update_write_res "RUN|正在校验并安装更新..."
     if [ -f "$VD/boot/mini-config.conf" ]; then
         cp -f "$VD/boot/mini-config.conf" "$_mu_stage/boot/mini-config.conf" 2>/dev/null || true
+        sed -i \
+            -e 's/^BOOST_MS=180$/BOOST_MS=350/' \
+            -e 's/^BOOST_MS=280$/BOOST_MS=350/' \
+            -e 's/^IDLE_FREEZE=25$/IDLE_FREEZE=0/' \
+            -e 's/^SINGLE_APP_AUTOWIFI=0$/SINGLE_APP_AUTOWIFI=1/' \
+            -e 's/^: "\${KFB_FLASH:=8}"$/KFB_FLASH=10/' \
+            -e 's/^: "\${KFB_FLASH:=10}"$/KFB_FLASH=10/' \
+            "$_mu_stage/boot/mini-config.conf" 2>/dev/null || true
+        grep -q '^G_EDGE_SENS=' "$_mu_stage/boot/mini-config.conf" 2>/dev/null || echo 'G_EDGE_SENS=2' >> "$_mu_stage/boot/mini-config.conf"
+        # One-time migration: upgrade old 1-bit DU / forced RGB565+ONEPAGE Mini display defaults to Balanced REAGL (KFB_SMOOTH=2)
+        if [ ! -f "$SYS/.vd-mig-smooth2" ]; then
+            sed -i \
+                -e 's/^KFB_SMOOTH=1$/KFB_SMOOTH=2/' \
+                -e 's/^: "\${KFB_SMOOTH:=1}"$/: "${KFB_SMOOTH:=2}"/' \
+                -e 's/^: "\${KFB_MODE:=2}"$/: "${KFB_MODE:=0}"/' \
+                -e 's/^: "\${KFB_SETTLE:=0}"$/: "${KFB_SETTLE:=40}"/' \
+                -e 's/^: "\${KFB_SCROLLWFM:=1}"$/: "${KFB_SCROLLWFM:=0}"/' \
+                -e '/^KFB_ONEPAGE=1$/d' \
+                -e '/^KFB_RGB565=1$/d' \
+                "$_mu_stage/boot/mini-config.conf" 2>/dev/null || true
+            : > "$SYS/.vd-mig-smooth2" 2>/dev/null || true
+        fi
+    fi
+    # One-time migration for 0.2.x upgraders whose settings.conf / mini-config.conf still has stale G_TWO_TAP=0
+    if [ ! -f "$SYS/.vd-mig-twotap" ]; then
+        [ -f "$_mu_stage/boot/mini-config.conf" ] && sed -i 's/^G_TWO_TAP=0$/G_TWO_TAP=1/' "$_mu_stage/boot/mini-config.conf" 2>/dev/null || true
+        # settings.conf 是用户自己的选择（关掉的双指轻点不能在更新后被强行打开；2026-12-07 审计），只迁移出厂配置
+        : > "$SYS/.vd-mig-twotap" 2>/dev/null || true
     fi
     find "$_mu_stage/boot" -type d -exec chmod 755 {} + 2>/dev/null || true
     find "$_mu_stage/boot" -type f -exec chmod 644 {} + 2>/dev/null || true
@@ -271,9 +619,27 @@ mini_update_run() {
         fi
     fi
 
-    # 7. Atomically update MiniStub.apk (NEVER touches $SYS/data)
+    # Optional: update $VD/bin/* helpers (e.g. vdprefetch) if present in bundle
+    if [ -d "$_mu_stage/bin" ]; then
+        mkdir -p "$VD/bin" 2>/dev/null || true
+        for _mu_bf in "$_mu_stage/bin"/*; do
+            [ -f "$_mu_bf" ] || continue
+            _mu_bn=${_mu_bf##*/}
+            if cp -f "$_mu_bf" "$VD/bin/$_mu_bn.new.$$" 2>/dev/null \
+                && chmod 755 "$VD/bin/$_mu_bn.new.$$" 2>/dev/null \
+                && mv -f "$VD/bin/$_mu_bn.new.$$" "$VD/bin/$_mu_bn" 2>/dev/null; then
+                :
+            else
+                rm -f "$VD/bin/$_mu_bn.new.$$" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    # 7. Atomically update MiniStub.apk (NEVER touches $SYS/data; supports read-only SquashFS /system via $SYS/apks/MiniStub.apk bind-mount)
     _mu_apk_dir=""
-    if [ -d "$SYS/rootfs/system/priv-app" ]; then
+    if [ -f "${W:-/dev/shm/veradroid-mini}/sqsh.mounted" ] || grep -q " $SYS/rootfs/system squashfs " /proc/mounts 2>/dev/null; then
+        _mu_apk_dir="$SYS/apks"
+    elif [ -d "$SYS/rootfs/system/priv-app" ]; then
         _mu_apk_dir="$SYS/rootfs/system/priv-app/MiniStub"
     elif [ -d "$SYS/system/priv-app" ]; then
         _mu_apk_dir="$SYS/system/priv-app/MiniStub"
@@ -309,6 +675,10 @@ mini_update_run() {
         fi
     fi
 
+    # 8b. Optional OTA system.sqsh + one-time WeRead AOT acceleration pack (non-fatal)
+    mini_update_sync_sqsh "$_mu_manifest" || true
+    mini_update_sync_aot "$_mu_manifest" "$_mu_tmp" || true
+
     # 9. Stamp $VD/build (and $VD/version if present) & mark pending cold-stop on next exit
     printf '%s\n' "$_mu_build" > "$VD/build.tmp.$$" 2>/dev/null \
         && chmod 644 "$VD/build.tmp.$$" 2>/dev/null \
@@ -321,10 +691,20 @@ mini_update_run() {
             || rm -f "$VD/version.tmp.$$" 2>/dev/null
     fi
     [ -n "${W:-}" ] && [ -d "$W" ] && touch "$W/update.pending" 2>/dev/null || true
+    mini_update_write_res "RUN|正在写入磁盘..."
+    type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
     sync 2>/dev/null || true
 
     _mu_cleanup
-    type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
+    # Clean stale OTA / Android temp staging files so repeated updates never accumulate bloat
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
+        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
+        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+    }
+    [ -n "${VD:-}" ] && {
+        rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true
+        [ -d "$VD/tmp" ] && rm -rf "$VD/tmp"/* 2>/dev/null || true
+    }
     mini_update_write_res "OK|updated|$_mu_build"
     type t >/dev/null 2>&1 && t "mini-update: updated ${_mu_local:-unknown} -> $_mu_build${_mu_insec:+ (tls-fallback)}"
     return 0

@@ -1,0 +1,224 @@
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -553,9 +553,10 @@
+         boolean disableSamplingProfiler = SystemProperties.getBoolean("config.disable_samplingprof",
+                 false);
+         boolean isEmulator = SystemProperties.get("ro.kernel.qemu").equals("1");
+-        final boolean isMini = SystemProperties.getBoolean("ro.vd.mini", false);
++        final boolean isMini = SystemProperties.getBoolean("ro.vd.mini", false)
++                || SystemProperties.getBoolean("ro.veradroid.mini", false);
+         if (isMini) {
+-            Slog.i(TAG, "VeraDroid Mini mode (ro.vd.mini=1): skipping non-essential system services");
++            Slog.i(TAG, "VeraDroid Mini mode (ro.vd.mini/ro.veradroid.mini=1): skipping non-essential system services");
+         }
+ 
+         try {
+@@ -566,7 +567,9 @@
+             ServiceManager.addService("scheduling_policy", new SchedulingPolicyService());
+             Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+ 
+-            mSystemServiceManager.startService(TelecomLoaderService.class);
++            if (!isMini) {
++                mSystemServiceManager.startService(TelecomLoaderService.class);
++            }
+ 
+             traceBeginAndSlog("StartTelephonyRegistry");
+             telephonyRegistry = new TelephonyRegistry(context);
+@@ -658,13 +661,15 @@
+                 mSystemServiceManager.startService(BluetoothService.class);
+             }
+ 
+-            traceBeginAndSlog("ConnectivityMetricsLoggerService");
+-            mSystemServiceManager.startService(MetricsLoggerService.class);
+-            Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
++            if (!isMini) {
++                traceBeginAndSlog("ConnectivityMetricsLoggerService");
++                mSystemServiceManager.startService(MetricsLoggerService.class);
++                Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+ 
+-            traceBeginAndSlog("IpConnectivityMetrics");
+-            mSystemServiceManager.startService(IpConnectivityMetrics.class);
+-            Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
++                traceBeginAndSlog("IpConnectivityMetrics");
++                mSystemServiceManager.startService(IpConnectivityMetrics.class);
++                Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
++            }
+ 
+             if (!isMini) {
+                 traceBeginAndSlog("PinnerService");
+@@ -842,7 +847,7 @@
+                 mSystemServiceManager.startService(
+                             "com.android.server.wifi.scanner.WifiScanningService");
+ 
+-                if (!disableRtt) {
++                if (!disableRtt && !isMini) {
+                     mSystemServiceManager.startService("com.android.server.wifi.RttService");
+                 }
+ 
+@@ -876,7 +881,7 @@
+                 }
+             }
+ 
+-            if (!disableNonCoreServices) {
++            if (!disableNonCoreServices && !isMini) {
+                 traceBeginAndSlog("StartUpdateLockService");
+                 try {
+                     ServiceManager.addService(Context.UPDATE_LOCK_SERVICE,
+@@ -885,9 +890,7 @@
+                     reportWtf("starting UpdateLockService", e);
+                 }
+                 Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+-            }
+ 
+-            if (!disableNonCoreServices) {
+                 mSystemServiceManager.startService(RecoverySystemService.class);
+             }
+ 
+@@ -1002,16 +1005,18 @@
+                     Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+ 
+-                Trace.traceBegin(Trace.TRACE_TAG_SYSTEM_SERVER,
+-                        "StartHardwarePropertiesManagerService");
+-                try {
+-                    hardwarePropertiesService = new HardwarePropertiesManagerService(context);
+-                    ServiceManager.addService(Context.HARDWARE_PROPERTIES_SERVICE,
+-                            hardwarePropertiesService);
+-                } catch (Throwable e) {
+-                    Slog.e(TAG, "Failure starting HardwarePropertiesManagerService", e);
++                if (!isMini) {
++                    Trace.traceBegin(Trace.TRACE_TAG_SYSTEM_SERVER,
++                            "StartHardwarePropertiesManagerService");
++                    try {
++                        hardwarePropertiesService = new HardwarePropertiesManagerService(context);
++                        ServiceManager.addService(Context.HARDWARE_PROPERTIES_SERVICE,
++                                hardwarePropertiesService);
++                    } catch (Throwable e) {
++                        Slog.e(TAG, "Failure starting HardwarePropertiesManagerService", e);
++                    }
++                    Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+-                Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+             }
+ 
+             if (!isMini) {
+@@ -1024,7 +1029,9 @@
+ 
+             mSystemServiceManager.startService(JobSchedulerService.class);
+ 
+-            mSystemServiceManager.startService(SoundTriggerService.class);
++            if (!isMini) {
++                mSystemServiceManager.startService(SoundTriggerService.class);
++            }
+ 
+             if (!disableNonCoreServices) {
+                 if (!isMini && mPackageManager.hasSystemFeature(PackageManager.FEATURE_BACKUP)) {
+@@ -1040,12 +1047,14 @@
+                     mSystemServiceManager.startService(VOICE_RECOGNITION_MANAGER_SERVICE_CLASS);
+                 }
+ 
+-                if (GestureLauncherService.isGestureLauncherEnabled(context.getResources())) {
+-                    Slog.i(TAG, "Gesture Launcher Service");
+-                    mSystemServiceManager.startService(GestureLauncherService.class);
++                if (!isMini) {
++                    if (GestureLauncherService.isGestureLauncherEnabled(context.getResources())) {
++                        Slog.i(TAG, "Gesture Launcher Service");
++                        mSystemServiceManager.startService(GestureLauncherService.class);
++                    }
++                    mSystemServiceManager.startService(SensorNotificationService.class);
++                    mSystemServiceManager.startService(ContextHubSystemService.class);
+                 }
+-                mSystemServiceManager.startService(SensorNotificationService.class);
+-                mSystemServiceManager.startService(ContextHubSystemService.class);
+             }
+ 
+             if (!isMini) {
+@@ -1105,7 +1114,7 @@
+                 Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+             }
+ 
+-            if (!disableNetwork && !disableNonCoreServices && EmergencyAffordanceManager.ENABLED) {
++            if (!disableNetwork && !disableNonCoreServices && !isMini && EmergencyAffordanceManager.ENABLED) {
+                 // EmergencyMode sevice
+                 mSystemServiceManager.startService(EmergencyAffordanceService.class);
+             }
+@@ -1115,7 +1124,7 @@
+                 mSystemServiceManager.startService(DreamManagerService.class);
+             }
+ 
+-            if (!disableNonCoreServices && ZygoteInit.PRELOAD_RESOURCES) {
++            if (!disableNonCoreServices && !isMini && ZygoteInit.PRELOAD_RESOURCES) {
+                 traceBeginAndSlog("StartAssetAtlasService");
+                 try {
+                     atlas = new AssetAtlasService(context);
+@@ -1126,7 +1135,7 @@
+                 Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+             }
+ 
+-            if (!disableNonCoreServices) {
++            if (!disableNonCoreServices && !isMini) {
+                 ServiceManager.addService(GraphicsStatsService.GRAPHICS_STATS_SERVICE,
+                         new GraphicsStatsService(context));
+             }
+@@ -1169,7 +1178,7 @@
+                     Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+ 
+-                if (!disableTrustManager) {
++                if (!disableTrustManager && !isMini) {
+                     mSystemServiceManager.startService(TrustManagerService.class);
+                 }
+ 
+@@ -1177,13 +1186,15 @@
+                     mSystemServiceManager.startService(FingerprintService.class);
+                 }
+ 
+-                traceBeginAndSlog("StartBackgroundDexOptService");
+-                try {
+-                    BackgroundDexOptService.schedule(context);
+-                } catch (Throwable e) {
+-                    reportWtf("starting BackgroundDexOptService", e);
++                if (!isMini) {
++                    traceBeginAndSlog("StartBackgroundDexOptService");
++                    try {
++                        BackgroundDexOptService.schedule(context);
++                    } catch (Throwable e) {
++                        reportWtf("starting BackgroundDexOptService", e);
++                    }
++                    Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+-                Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+             }
+             if (!isMini) {
+                 // LauncherAppsService uses ShortcutService.
+@@ -1193,7 +1204,7 @@
+             }
+         }
+ 
+-        if (!disableNonCoreServices && !disableMediaProjection) {
++        if (!disableNonCoreServices && !disableMediaProjection && !isMini) {
+             mSystemServiceManager.startService(MediaProjectionManagerService.class);
+         }
+ 
+@@ -1350,13 +1361,15 @@
+                     Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+ 
+-                Trace.traceBegin(Trace.TRACE_TAG_SYSTEM_SERVER, "StartSystemUI");
+-                try {
+-                    startSystemUi(context);
+-                } catch (Throwable e) {
+-                    reportWtf("starting System UI", e);
++                if (!isMini) {
++                    Trace.traceBegin(Trace.TRACE_TAG_SYSTEM_SERVER, "StartSystemUI");
++                    try {
++                        startSystemUi(context);
++                    } catch (Throwable e) {
++                        reportWtf("starting System UI", e);
++                    }
++                    Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 }
+-                Trace.traceEnd(Trace.TRACE_TAG_SYSTEM_SERVER);
+                 Trace.traceBegin(Trace.TRACE_TAG_SYSTEM_SERVER, "MakeNetworkScoreReady");
+                 try {
+                     if (networkScoreF != null) networkScoreF.systemReady();

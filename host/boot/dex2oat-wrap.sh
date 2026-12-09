@@ -8,7 +8,7 @@
 # Why: 番茄免费小说 7.4.5 extracts ~15 plugin APKs on first start and runs up to three dex2oat --compiler-filter=speed
 # at once in the background (one took 56 s); on a 1 GB Kindle that swaps the whole system and the
 # app's own pages (书城 / 书架) stay blank for minutes. Even interpret-only still verified the big plugins for 67-99 s
-# each (.23); verify-at-runtime does no compile work at all.
+# each (测试机); verify-at-runtime does no compile work at all.
 sec=0 last=
 for a in "$@"; do
     case "$a" in

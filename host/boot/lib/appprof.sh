@@ -98,6 +98,12 @@ appprof_fg() {
     if [ -n "$ap_new" ] && grep -q '^KFB_FLASH=' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
         ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_FLASH=')
     fi
+    # 刷新档位同理：Mini 默认的面板（MiniPanelActivity）点“清晰 / 均衡 / 极速”只写全局 KFB_SMOOTH，微信读书的内置推荐
+    # （KFB_SMOOTH=2）每次都盖回去，按钮点了没有任何效果（2026-12-08 模拟器 pw6：面板选极速，日志仍是
+    # “app display com.tencent.weread.eink: same as before (KFB_SMOOTH=2 ...)”）。用户在全局里明确选过档位，内置推荐就不再改档位。
+    if [ -n "$ap_new" ] && grep -q '^KFB_SMOOTH=' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
+        ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_SMOOTH=\|^KFB_MODE=\|^KFB_HOLD=\|^KFB_SETTLE=')
+    fi
     ap_old=$(cat $SYS/settings.app 2>/dev/null)
     if [ "$ap_new" = "$ap_old" ]; then
         # 参数没变也算换了窗口：KFB_NEWWIN=1 时照样让新应用的第一屏闪刷一次；桌面 / 应用之间切换时数页开关（FLIPCOUNT）照样要换
@@ -307,7 +313,7 @@ appprof_oec() {
 # 内置表里的 DENSITY（多看）交给镜像按进程换，还是照旧由宿主换全局密度。ro.vd.oec=2 起的镜像才交给镜像：
 # ro.vd.oec=1（1.00 的 pw6-a8ffca4）只换了 Resources / Display，进程的默认密度（ActivityThread.mCurDefaultDisplayDpi ->
 # DisplayMetrics.DENSITY_DEVICE、Bitmap 的默认密度）还是 300。多看把正文画进按默认密度建的 Bitmap、再贴到 376 的画布上：
-# 整页放大 376 / 300 = 1.25 倍，下面几行压到页脚、出了屏幕（.23 实测；1.00 用户反馈“多看排版有问题”）。
+# 整页放大 376 / 300 = 1.25 倍，下面几行压到页脚、出了屏幕（测试机 实测；1.00 用户反馈“多看排版有问题”）。
 # 这种镜像上带 DENSITY 的内置规则仍由宿主换全局密度（和 0.99 一样：density.apps 有它、appoec 里不带 DENSITY），其它 OEC_* 照旧。
 # 用户自己在“应用优化”里选的 OEC_DPI 照旧给镜像（宿主的全局切换只认内置表）。
 appprof_oec_density() {

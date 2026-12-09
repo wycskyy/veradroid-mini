@@ -28,8 +28,8 @@ import java.util.Map;
 
 public class MiniPanelActivity extends Activity {
     private static final long USER_EDIT_GUARD_MS = 1500L;
-    private static final String DEFAULT_BUILD = "0.2.4";
-    private static final int[] FLASH_PRESETS = {0, 5, 10, 15, 20};
+    private static final String DEFAULT_BUILD = "0.3.0";
+    private static final int[] FLASH_PRESETS = {0, 5, 10, 15, 20, 50, 100};
     private static final int[] ROTATE_PRESETS = {0, 90, 180, 270};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -49,14 +49,22 @@ public class MiniPanelActivity extends Activity {
     private int flashPages = 8;      // 0=关闭, 5/10/15/20页
     private int rotateDeg = 0;       // 0=竖屏, 90=横屏, 180=倒置, 270=反横
     private boolean wifiOn = false;
+    private String wifiSsid = "";
+    private boolean wifiConnected = false;
     private boolean directBoot = false;
     private boolean accelHw = false;
     private boolean autoRotate = true;
     private boolean pageKeysHw = false;
     private boolean pageKeysSwap = false;
     private boolean animOn = false;
+    private boolean wereadCoverOn = true;
+    private boolean saverTransOn = false;
+    private boolean nativePanelOn = false;
     private long lastAnimSetAt = 0L;
     private long lastPageKeysSwapSetAt = 0L;
+    private long lastWereadCoverSetAt = 0L;
+    private long lastSaverTransSetAt = 0L;
+    private long lastNativePanelSetAt = 0L;
     private int batteryPct = -1;
     private boolean batteryCharging = false;
     private boolean hasLight = true;
@@ -101,10 +109,16 @@ public class MiniPanelActivity extends Activity {
     private TextView btnDirectBoot;
     private TextView btnAutoRotate;
     private TextView btnAnim;
+    private TextView btnWereadCover;
+    private TextView btnSaverTrans;
+    private TextView btnNativePanel;
     private TextView btnPageKeysSwap;
     private TextView btnUploadDiag;
     private TextView btnCheckUpdate;
     private TextView btnCleanCache;
+    private TextView btnMoreToggle;
+    private LinearLayout moreContainer;
+    private boolean moreExpanded = false;
     private TextView txtDiagStatus;
 
     private boolean diagUploading = false;
@@ -178,7 +192,22 @@ public class MiniPanelActivity extends Activity {
             updatePollAttempts++;
             String res = KfbBridge.readUpdateResult();
             long mt = KfbBridge.getUpdateResultMtime();
-            boolean fresh = (res != null) && (mt > updateStartMtime || updatePollAttempts >= 2);
+            // Never read a stale ERR|/OK| left over from a previous run (mt <= updateStartMtime, or 1s tmpfs mtime granularity on first poll).
+            boolean fresh = (res != null) && (updateStartMtime == 0L || mt > updateStartMtime);
+            if (fresh && updatePollAttempts <= 1 && res.startsWith("ERR|") && updateStartMtime > 0L && mt <= updateStartMtime + 1000L) {
+                handler.postDelayed(this, 1000L);
+                return;
+            }
+            if (fresh && res.startsWith("RUN|")) {
+                String progress = res.substring(4).trim();
+                if (!progress.isEmpty() && txtDiagStatus != null) {
+                    txtDiagStatus.setText(progress);
+                    txtDiagStatus.setVisibility(View.VISIBLE);
+                }
+                resetIdleClose();
+                handler.postDelayed(this, 1000L);
+                return;
+            }
             if (fresh && (res.startsWith("OK|") || res.startsWith("ERR|"))) {
                 updateChecking = false;
                 if (btnCheckUpdate != null) {
@@ -293,23 +322,46 @@ public class MiniPanelActivity extends Activity {
         requestFreshStatus();
     }
 
+    private static final long IDLE_CLOSE_MS = 45000L;
+    private final Runnable idleCloseTask = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || diagUploading || updateChecking) return;
+            closePanel();
+        }
+    };
+
+    private void resetIdleClose() {
+        handler.removeCallbacks(idleCloseTask);
+        handler.postDelayed(idleCloseTask, IDLE_CLOSE_MS);
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        resetIdleClose();
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         loadState();
         refreshUi();
         requestFreshStatus();
+        resetIdleClose();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         requestFreshStatus();
+        resetIdleClose();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        handler.removeCallbacks(idleCloseTask);
         handler.removeCallbacks(statusRefreshTask);
         handler.removeCallbacks(diagPollTask);
         handler.removeCallbacks(updatePollTask);
@@ -323,6 +375,7 @@ public class MiniPanelActivity extends Activity {
 
     @Override
     public void finish() {
+        handler.removeCallbacks(idleCloseTask);
         handler.removeCallbacks(statusRefreshTask);
         handler.removeCallbacks(diagPollTask);
         handler.removeCallbacks(updatePollTask);
@@ -332,6 +385,7 @@ public class MiniPanelActivity extends Activity {
     }
 
     private void closePanel() {
+        handler.removeCallbacks(idleCloseTask);
         handler.removeCallbacks(statusRefreshTask);
         handler.removeCallbacks(diagPollTask);
         handler.removeCallbacks(updatePollTask);
@@ -391,9 +445,37 @@ public class MiniPanelActivity extends Activity {
         if (now - lastAnimSetAt > USER_EDIT_GUARD_MS) {
             animOn = parseInt(s.get("KFB_ANIM_MODE"), 0) != 0;
         }
+        if (now - lastWereadCoverSetAt > USER_EDIT_GUARD_MS) {
+            String wc = readFirstLine("/dev/kfb/weread-cover");
+            if ("0".equals(wc) || "1".equals(wc)) {
+                wereadCoverOn = "1".equals(wc);
+            } else {
+                wereadCoverOn = !"0".equals(s.get("KFB_SAVER_WEREAD_COVER"));
+            }
+        }
+        if (now - lastSaverTransSetAt > USER_EDIT_GUARD_MS) {
+            String stv = readFirstLine("/dev/kfb/saver-trans");
+            if ("0".equals(stv) || "1".equals(stv)) {
+                saverTransOn = "1".equals(stv);
+            } else {
+                saverTransOn = "1".equals(s.get("KFB_SAVER_TRANS"));
+            }
+        }
+        if (now - lastNativePanelSetAt > USER_EDIT_GUARD_MS) {
+            String npv = readFirstLine("/dev/kfb/native-panel");
+            if ("0".equals(npv) || "1".equals(npv)) {
+                nativePanelOn = "1".equals(npv);
+            } else {
+                nativePanelOn = "1".equals(s.get("NATIVE_PANEL")) || "1".equals(s.get("MINI_NATIVE_PANEL"));
+            }
+        }
         if (now - lastWifiSetAt > USER_EDIT_GUARD_MS) {
             wifiOn = "1".equals(st.get("wifi"));
         }
+        String ssidRaw = st.get("ssid");
+        wifiSsid = ssidRaw != null ? ssidRaw.trim() : "";
+        String lanRaw = st.get("lanip");
+        wifiConnected = (lanRaw != null && !lanRaw.trim().isEmpty()) || !wifiSsid.isEmpty();
         if (now - lastDirectBootSetAt > USER_EDIT_GUARD_MS) {
             directBoot = "1".equals(st.get("directboot"));
         }
@@ -631,6 +713,13 @@ public class MiniPanelActivity extends Activity {
         btnClearMode.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                // 老机型（512 MB 级：PW3 / PW4 / Voyage / Oasis / KT4 等）上“清晰”用最准的灰度刷新，每次刷新明显更慢；
+                // 用户诊断里同机型“觉得卡”的一组选清晰的比例高得多，点的时候说一声（只提示，不拦）
+                if (smoothMode != 3 && isSlowDevice()) {
+                    Toast.makeText(MiniPanelActivity.this,
+                            "清晰档在这台机器上刷新会明显变慢，翻页、滚动觉得卡可以换回“均衡”",
+                            Toast.LENGTH_LONG).show();
+                }
                 setSmoothMode(3);
             }
         });
@@ -698,11 +787,7 @@ public class MiniPanelActivity extends Activity {
                 cycleRotate();
             }
         });
-        card.addView(displayRow);
-
-        // Row 3: Wi-Fi + Direct-Boot + Auto-Rotate (if ACCEL_HW=1)
-        LinearLayout toggleRow = makeRow(dp(8));
-        btnWifi = makeFlexButton("Wi-Fi", toggleRow, 0);
+        btnWifi = makeFlexButton("Wi-Fi", displayRow, dp(8));
         btnWifi.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -712,7 +797,85 @@ public class MiniPanelActivity extends Activity {
                 refreshUi();
             }
         });
-        btnDirectBoot = makeFlexButton("开机直进：关", toggleRow, dp(8));
+        card.addView(displayRow);
+
+        // Crisp 1dp hairline divider matching Mainline BlocksPanel card style
+        View actionRule = new View(this);
+        actionRule.setBackgroundColor(Color.BLACK);
+        LinearLayout.LayoutParams ruleLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        ruleLp.topMargin = dp(10);
+        card.addView(actionRule, ruleLp);
+
+        // Row 3: Core Actions — Reopen Reading App + Return to Kindle + Full Exit
+        LinearLayout actionRow = makeRow(dp(10));
+        TextView btnReopen = makeFlexButton("回阅读应用", actionRow, 0);
+        btnReopen.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent launch = getPackageManager().getLaunchIntentForPackage(singleApp);
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                    try {
+                        startActivity(launch);
+                    } catch (Throwable ignored) {}
+                }
+                finish();
+                overridePendingTransition(0, 0);
+            }
+        });
+        TextView btnExit = makeFlexButton("返回 Kindle", actionRow, dp(8));
+        styleButton(btnExit, true);
+        btnExit.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                KfbBridge.sendCmd("exit");
+                closePanel();
+            }
+        });
+        TextView btnQuitFull = makeFlexButton("完全退出", actionRow, dp(8));
+        btnQuitFull.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new AlertDialog.Builder(MiniPanelActivity.this)
+                        .setTitle("完全退出 VeraDroid Mini")
+                        .setMessage("将彻底关闭 Android 容器并释放全部内存（不保留后台冻结），确定退出吗？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("完全退出", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                KfbBridge.sendCmd("quit_full");
+                                closePanel();
+                            }
+                        })
+                        .show();
+            }
+        });
+        card.addView(actionRow);
+
+        // Row 4: 1-tap expandable "更多设置" drawer (keeps default pull-down ultra-compact)
+        LinearLayout moreToggleRow = makeRow(dp(8));
+        btnMoreToggle = makeFlexButton("更多设置 +", moreToggleRow, 0);
+        btnMoreToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                moreExpanded = !moreExpanded;
+                if (moreContainer != null) {
+                    moreContainer.setVisibility(moreExpanded ? View.VISIBLE : View.GONE);
+                }
+                btnMoreToggle.setText(moreExpanded ? "收起更多设置 -" : "更多设置 +");
+            }
+        });
+        card.addView(moreToggleRow);
+
+        // Expandable container for infrequent toggles & maintenance tools (collapsed by default)
+        moreContainer = new LinearLayout(this);
+        moreContainer.setOrientation(LinearLayout.VERTICAL);
+        moreContainer.setVisibility(View.GONE);
+
+        // More Row A: Direct-Boot + Page-Turn Anim + Auto-Rotate (if ACCEL_HW) + Page-Key Swap (if PAGE_KEYS_HW)
+        LinearLayout toggleRow = makeRow(dp(8));
+        btnDirectBoot = makeFlexButton("开机直进：关", toggleRow, 0);
         btnDirectBoot.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -722,6 +885,16 @@ public class MiniPanelActivity extends Activity {
                 refreshUi();
                 handler.removeCallbacks(statusRefreshTask);
                 handler.postDelayed(statusRefreshTask, 800L);
+            }
+        });
+        btnAnim = makeFlexButton("翻页动画：关", toggleRow, dp(8));
+        btnAnim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                animOn = !animOn;
+                lastAnimSetAt = SystemClock.uptimeMillis();
+                KfbBridge.applySetting("KFB_ANIM_MODE", animOn ? "1" : "0");
+                refreshUi();
             }
         });
         if (accelHw) {
@@ -735,22 +908,8 @@ public class MiniPanelActivity extends Activity {
                 }
             });
         }
-        card.addView(toggleRow);
-
-        // Row 3b: Page-Turn Animation + Physical Page-Key Swap (for KO3/KO2/KV)
-        LinearLayout extraRow = makeRow(dp(8));
-        btnAnim = makeFlexButton("翻页动画：关", extraRow, 0);
-        btnAnim.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                animOn = !animOn;
-                lastAnimSetAt = SystemClock.uptimeMillis();
-                KfbBridge.applySetting("KFB_ANIM_MODE", animOn ? "1" : "0");
-                refreshUi();
-            }
-        });
         if (pageKeysHw) {
-            btnPageKeysSwap = makeFlexButton("翻页键：默认", extraRow, dp(8));
+            btnPageKeysSwap = makeFlexButton("翻页键：默认", toggleRow, dp(8));
             btnPageKeysSwap.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -761,34 +920,56 @@ public class MiniPanelActivity extends Activity {
                 }
             });
         }
-        card.addView(extraRow);
+        moreContainer.addView(toggleRow);
 
-        // Row 4: Reopen Reading App + Return to Kindle Bookshelf
-        LinearLayout actionRow = makeRow(dp(8));
-        TextView btnReopen = makeFlexButton("重新打开阅读应用", actionRow, 0);
-        btnReopen.setOnClickListener(new View.OnClickListener() {
+        // More Row B: Cover Screensaver + Transparent Screensaver + 0ms Native Panel
+        LinearLayout extraRow = makeRow(dp(8));
+        btnWereadCover = makeFlexButton("封面屏保：开", extraRow, 0);
+        btnWereadCover.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                Intent launch = getPackageManager().getLaunchIntentForPackage(singleApp);
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-                    startActivity(launch);
+                wereadCoverOn = !wereadCoverOn;
+                lastWereadCoverSetAt = SystemClock.uptimeMillis();
+                KfbBridge.sendCmd("wereadcover " + (wereadCoverOn ? "1" : "0"));
+                if (wereadCoverOn && saverTransOn) {
+                    saverTransOn = false;
+                    lastSaverTransSetAt = SystemClock.uptimeMillis();
+                    KfbBridge.sendCmd("savertrans 0");
                 }
-                closePanel();
+                refreshUi();
             }
         });
-        TextView btnExit = makeFlexButton("返回原生 Kindle", actionRow, dp(8));
-        styleButton(btnExit, true);
-        btnExit.setOnClickListener(new View.OnClickListener() {
+        btnSaverTrans = makeFlexButton("透明屏保：关", extraRow, dp(8));
+        btnSaverTrans.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                KfbBridge.sendCmd("exit");
-                closePanel();
+                saverTransOn = !saverTransOn;
+                lastSaverTransSetAt = SystemClock.uptimeMillis();
+                KfbBridge.sendCmd("savertrans " + (saverTransOn ? "1" : "0"));
+                refreshUi();
             }
         });
-        card.addView(actionRow);
+        btnNativePanel = makeFlexButton("极速面板(0ms)：关", extraRow, dp(8));
+        btnNativePanel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                nativePanelOn = !nativePanelOn;
+                lastNativePanelSetAt = SystemClock.uptimeMillis();
+                KfbBridge.sendCmd("nativepanel " + (nativePanelOn ? "1" : "0"));
+                refreshUi();
+                String msg = nativePanelOn
+                        ? "已开启极速原生面板 (0ms)，下次下拉零内存瞬开；点 Full Panel 可切回完整面板"
+                        : "已切回完整面板";
+                if (txtDiagStatus != null) {
+                    txtDiagStatus.setText(msg);
+                    txtDiagStatus.setVisibility(View.VISIBLE);
+                }
+                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_SHORT).show();
+            }
+        });
+        moreContainer.addView(extraRow);
 
-        // Row 5: One-Click Diagnostic Log Upload + Online Update Check + Cache Clean
+        // More Row C: One-Click Diagnostic Log Upload + Online Update Check + Cache Clean
         LinearLayout diagRow = makeRow(dp(8));
         btnUploadDiag = makeFlexButton("上传日志", diagRow, 0);
         btnUploadDiag.setOnClickListener(new View.OnClickListener() {
@@ -811,7 +992,8 @@ public class MiniPanelActivity extends Activity {
                 startCleanCache();
             }
         });
-        card.addView(diagRow);
+        moreContainer.addView(diagRow);
+        card.addView(moreContainer);
 
         txtDiagStatus = new TextView(this);
         txtDiagStatus.setGravity(Gravity.CENTER);
@@ -855,6 +1037,17 @@ public class MiniPanelActivity extends Activity {
         refreshUi();
     }
 
+    private boolean isSlowDevice() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi.totalMem > 0 && mi.totalMem < 600L * 1024 * 1024;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void setSmoothMode(int mode) {
         smoothMode = mode;
         lastModeSetAt = SystemClock.uptimeMillis();
@@ -892,31 +1085,44 @@ public class MiniPanelActivity extends Activity {
 
     private void cycleRotate() {
         final int prev = rotateDeg;
-        int nextVal = ROTATE_PRESETS[0];
+        final String[] labels = { "竖屏 0°", "横屏 90°", "倒竖 180°", "反横 270°" };
+        int curIdx = 0;
         for (int i = 0; i < ROTATE_PRESETS.length; i++) {
             if (ROTATE_PRESETS[i] == prev) {
-                nextVal = ROTATE_PRESETS[(i + 1) % ROTATE_PRESETS.length];
+                curIdx = i;
                 break;
             }
         }
-        final int next = nextVal;
-        final boolean axisChanged = ((prev % 180) != (next % 180));
-        final String label = formatRotateName(next);
-        if (axisChanged) {
-            new AlertDialog.Builder(this)
-                    .setTitle("切换屏幕方向")
-                    .setMessage("切换为「" + label + "」将重启 Mini（防误触确认），确定继续吗？")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("确认切换", new DialogInterface.OnClickListener() {
-                        @Override
-                        public void onClick(DialogInterface dialog, int which) {
-                            applyRotate(next, true, label);
+        new AlertDialog.Builder(this)
+                .setTitle("选择屏幕方向")
+                .setSingleChoiceItems(labels, curIdx, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        if (which < 0 || which >= ROTATE_PRESETS.length) return;
+                        final int next = ROTATE_PRESETS[which];
+                        if (next == prev) return;
+                        final boolean axisChanged = ((prev % 180) != (next % 180));
+                        final String label = formatRotateName(next);
+                        if (axisChanged) {
+                            new AlertDialog.Builder(MiniPanelActivity.this)
+                                    .setTitle("切换屏幕方向")
+                                    .setMessage("切换为「" + label + "」将重启 Mini（防误触确认），确定继续吗？")
+                                    .setNegativeButton("取消", null)
+                                    .setPositiveButton("确认切换", new DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(DialogInterface d2, int w2) {
+                                            applyRotate(next, true, label);
+                                        }
+                                    })
+                                    .show();
+                        } else {
+                            applyRotate(next, false, label);
                         }
-                    })
-                    .show();
-        } else {
-            applyRotate(next, false, label);
-        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void applyRotate(int next, boolean axisChanged, String label) {
@@ -1038,11 +1244,23 @@ public class MiniPanelActivity extends Activity {
             btnRotate.setText("方向：" + formatRotateName(rotateDeg));
             styleButton(btnRotate, rotateDeg != 0);
         }
-        btnWifi.setText(wifiOn ? "Wi-Fi：开" : "Wi-Fi：关");
+        if (!wifiOn) {
+            btnWifi.setText("Wi-Fi：关");
+        } else if (!wifiSsid.isEmpty()) {
+            btnWifi.setText("Wi-Fi：" + wifiSsid);
+        } else if (wifiConnected) {
+            btnWifi.setText("Wi-Fi：已连接");
+        } else {
+            btnWifi.setText("Wi-Fi：未连接");
+        }
         styleButton(btnWifi, wifiOn);
         if (btnDirectBoot != null) {
             btnDirectBoot.setText(directBoot ? "直进：开" : "直进：关");
             styleButton(btnDirectBoot, directBoot);
+        }
+        if (btnNativePanel != null) {
+            btnNativePanel.setText(nativePanelOn ? "极速面板(0ms)：开" : "极速面板(0ms)：关");
+            styleButton(btnNativePanel, nativePanelOn);
         }
         if (btnAutoRotate != null) {
             btnAutoRotate.setText(autoRotate ? "重力：开" : "重力：关");
@@ -1051,6 +1269,14 @@ public class MiniPanelActivity extends Activity {
         if (btnAnim != null) {
             btnAnim.setText(animOn ? "翻页动画：开" : "翻页动画：关");
             styleButton(btnAnim, animOn);
+        }
+        if (btnWereadCover != null) {
+            btnWereadCover.setText(wereadCoverOn ? "封面屏保：开" : "封面屏保：关");
+            styleButton(btnWereadCover, wereadCoverOn);
+        }
+        if (btnSaverTrans != null) {
+            btnSaverTrans.setText(saverTransOn ? "透明屏保：开" : "透明屏保：关");
+            styleButton(btnSaverTrans, saverTransOn);
         }
         if (btnPageKeysSwap != null) {
             btnPageKeysSwap.setText(pageKeysSwap ? "翻页键：对调" : "翻页键：默认");
@@ -1115,7 +1341,8 @@ public class MiniPanelActivity extends Activity {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setSingleLine(true);
         tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tv.setPadding(dp(4), dp(8), dp(4), dp(8));
+        tv.setMinimumHeight(dp(40));
+        tv.setPadding(dp(6), dp(9), dp(6), dp(9));
         styleButton(tv, active);
         return tv;
     }
@@ -1125,7 +1352,7 @@ public class MiniPanelActivity extends Activity {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(active ? Color.BLACK : Color.WHITE);
         bg.setStroke(dp(2), Color.BLACK);
-        bg.setCornerRadius(dp(4));
+        bg.setCornerRadius(dp(6));
         tv.setBackground(bg);
     }
 
@@ -1153,5 +1380,20 @@ public class MiniPanelActivity extends Activity {
         if (v < 1.0f) return 1.0f;
         if (v > 2.5f) return 2.5f;
         return v;
+    }
+
+    private static String readFirstLine(String path) {
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.FileReader(path));
+            String line = br.readLine();
+            return line != null ? line.trim() : null;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Exception ignored) {}
+            }
+        }
     }
 }
