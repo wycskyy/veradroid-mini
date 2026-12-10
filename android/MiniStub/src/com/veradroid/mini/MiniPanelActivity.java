@@ -116,6 +116,9 @@ public class MiniPanelActivity extends Activity {
     private TextView btnSaverTrans;
     private TextView btnNativePanel;
     private TextView btnClock;
+    private TextView btnClockPos;
+    private String clockPosCur = "tr";
+    private static String clockPosName(String p) { return "tl".equals(p) ? "左上" : "bl".equals(p) ? "左下" : "br".equals(p) ? "右下" : "右上"; }
     // 面板占的矩形（屏幕像素）告诉宿主：显示桥按局部快刷画面板，底下的字会透进来、关掉后框会留影子（#144）。
     // 宿主等这一块画完，用 FBInk 对它单独做一次 GC16 整块刷新。
     private LinearLayout panelCard;
@@ -1050,6 +1053,19 @@ public class MiniPanelActivity extends Activity {
                 // 面板开着时浮层先藏着（关面板时会按设置显示 / 收掉）；关的时候马上收掉
                 if (!clockOverlayOn) StatusOverlayService.send(MiniPanelActivity.this, StatusOverlayService.ACTION_STOP);
                 refreshUi();
+            }
+        });
+        // 时间电量放在哪个角（#188）：点一下换下一个位置
+        clockPosCur = StatusOverlayService.pos();
+        btnClockPos = makeFlexButton("位置：" + clockPosName(clockPosCur), clockRow, dp(8));
+        btnClockPos.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String cur = clockPosCur;
+                String next = "tr".equals(cur) ? "tl" : "tl".equals(cur) ? "bl" : "bl".equals(cur) ? "br" : "tr";
+                clockPosCur = next;
+                KfbBridge.applySetting("CLOCK_POS", next);
+                btnClockPos.setText("位置：" + clockPosName(next));
             }
         });
         moreContainer.addView(clockRow);

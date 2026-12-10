@@ -547,9 +547,23 @@ mini_update_run() {
     mini_update_write_res "RUN|正在下载系统更新包..."
     _mu_boot_tgz="$_mu_tmp/veradroid-mini-boot.tgz"
     _mu_apk="$_mu_tmp/MiniStub.apk"
+    # 下载进度（#172）：每 2 秒看一眼下了多少；清单里有 boot_size 就报百分比，没有就报已下载多少 MB
+    _mu_boot_size=$(_mu_json_get "boot_size" "$_mu_manifest"); case "$_mu_boot_size" in ''|*[!0-9]*) _mu_boot_size=0 ;; esac
+    : > "$_mu_tmp/.dl" 2>/dev/null
+    ( while [ -f "$_mu_tmp/.dl" ]; do
+          sleep 2; [ -f "$_mu_tmp/.dl" ] || break
+          _mp_n=$(wc -c < "$_mu_boot_tgz.part" 2>/dev/null || echo 0); _mp_n=${_mp_n:-0}
+          [ "$_mp_n" -gt 0 ] 2>/dev/null || continue
+          if [ "$_mu_boot_size" -gt 0 ]; then _mp_p=$((_mp_n * 100 / _mu_boot_size)); [ $_mp_p -gt 99 ] && _mp_p=99
+              mini_update_write_res "RUN|正在下载系统更新包… $_mp_p%"
+          else mini_update_write_res "RUN|正在下载系统更新包… 已下载 $((_mp_n / 1048576)).$(( (_mp_n % 1048576) * 10 / 1048576 )) MB"; fi
+      done ) </dev/null >/dev/null 2>&1 &
+    _mu_dlp=$!
     # boot 包 / MiniStub 给 600 秒：大于 120 秒 _mu_fetch_one 才开断点续传（-C -）。以前 120 秒、不续传，每次重试都从零开始，
     # 夜里服务器出口只有几 KB/s 时 3.6 MB 的 boot 包永远下不完，面板一直报“下载系统脚本包失败”（#106 KPW4：实测 7 KB/s）
-    if ! _mu_fetch "$_mu_boot_url" "$_mu_boot_tgz" 600; then
+    _mu_fetch "$_mu_boot_url" "$_mu_boot_tgz" 600; _mu_frc=$?
+    rm -f "$_mu_tmp/.dl" 2>/dev/null; kill "$_mu_dlp" 2>/dev/null
+    if [ "$_mu_frc" != 0 ]; then
         _mu_cleanup
         mini_update_write_res "ERR|下载系统脚本包失败"
         type t >/dev/null 2>&1 && t "mini-update: failed to download boot bundle"

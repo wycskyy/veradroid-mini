@@ -736,6 +736,8 @@ run_in_ns() {
         if [ -z "$KLIB_SKIP" ] && [ -d /mnt/base-us/documents ] && [ -d $R$KLIB_MP ]; then
             if klib_link $R/data; then
                 mount --bind /mnt/base-us/documents $R$KLIB_MP
+                # Kindle 买的书的侧边数据（Downloads）和词典在 Android 里只读（common.sh 的 klib_protect，同完整版 2.0.80；#183）
+                [ "${KLIB_BIND:-0}" != ro ] && type klib_protect >/dev/null 2>&1 && klib_protect $R$KLIB_MP
                 if [ "${KLIB_BIND:-0}" = ro ]; then
                     mount -o remount,ro,bind $R$KLIB_MP 2>/dev/null || { umount $R$KLIB_MP 2>/dev/null; echo "veradroid: ro bind failed, Kindle library NOT bound" >&2; }
                 fi

@@ -116,6 +116,58 @@ sqsh_apply_pending() {
     return 0
 }
 
+# 启动镜像（/system/framework/arm：boot.art、boot*.oat，约 70 MB）不压缩的副本（Mini 比完整版卡：#484 KV）。
+# 系统镜像是 gzip 压缩的 squashfs，Android 一直在读这几个文件；内存紧的机型上它们的缓存常被挤掉，挤掉后每次缺页都要重新解压
+# 32 KB，单核机器上一直占着 CPU。开机完成后在后台拷一份到系统盘（$SYS/hotboot/<镜像大小-时间>/，空间够才拷），下次启动
+# 把它绑在 /system/framework/arm 上：内容一字不差（boot.art 的校验和、应用编好的 odex 都照旧有效），只是不用再解压。
+# 系统镜像换了（大小 / 时间变了）旧副本自动作废、删掉。SQSH_HOTBOOT=0 关掉。
+sqsh_hot_dir() { # $1 = 镜像文件
+    [ -n "$1" ] && [ -f "$1" ] || return 1
+    echo "$SYS/hotboot/$(stat -c %s-%Y "$1" 2>/dev/null)"
+}
+sqsh_hot_bind() { # $1 = 镜像文件  $2 = 1（在容器的挂载命名空间里）
+    [ "${SQSH_HOTBOOT:-1}" = 1 ] || return 0
+    _sh_d=$(sqsh_hot_dir "$1") || return 0
+    [ -f "$_sh_d/.complete" ] && [ -d "$R/system/framework/arm" ] || return 0
+    grep -q " $R/system/framework/arm " /proc/mounts 2>/dev/null && return 0
+    if mount --bind "$_sh_d" "$R/system/framework/arm" 2>/dev/null; then
+        [ "$2" = 1 ] || t "[sqsh] boot image served uncompressed from ${_sh_d#$SYS/}"
+    fi
+    return 0
+}
+# 开机完成后后台调（afterboot.sh）。已经有了 / 空间不够（拷完至少还剩 150 MB）/ 系统镜像没挂上就什么都不做
+sqsh_hot_prepare() {
+    [ "${SQSH_HOTBOOT:-1}" = 1 ] || return 0
+    _hp_img=$(sqsh_find_image) || return 0
+    grep -q " $R/system squashfs " /proc/mounts 2>/dev/null || [ -f "$W/sqsh.mounted" ] || return 0
+    _hp_d=$(sqsh_hot_dir "$_hp_img") || return 0
+    for _hp_o in "$SYS"/hotboot/*; do [ -d "$_hp_o" ] && [ "$_hp_o" != "$_hp_d" ] && rm -rf "$_hp_o"; done
+    [ -f "$_hp_d/.complete" ] && return 0
+    # 系统镜像挂在宿主上就直接读；挂在容器自己的挂载命名空间里（老机型）就从容器 init 的 /proc/<pid>/root 读
+    _hp_src=$R/system/framework/arm; _hp_mf=/proc/mounts
+    if [ ! -f "$_hp_src/boot.art" ]; then
+        _hp_pid=$(cat "$W/pid" 2>/dev/null)
+        [ -n "$_hp_pid" ] && [ -f "/proc/$_hp_pid/root/system/framework/arm/boot.art" ] || return 0
+        _hp_src=/proc/$_hp_pid/root/system/framework/arm; _hp_mf=/proc/$_hp_pid/mounts
+    fi
+    # 已经绑着副本的话源目录就是副本本身：不用拷
+    grep -q "/system/framework/arm " "$_hp_mf" 2>/dev/null && return 0
+    _hp_need=$(du -sk "$_hp_src" 2>/dev/null | awk '{print $1}')
+    _hp_free=$(df -k "$SYS" 2>/dev/null | awk 'NR == 2 {print $4}')
+    case "$_hp_need$_hp_free" in ''|*[!0-9]*) return 0 ;; esac
+    if [ $((_hp_free - _hp_need)) -lt "${SQSH_HOTBOOT_RESERVE:-153600}" ] 2>/dev/null; then t "[sqsh] hotboot: not enough room (need ${_hp_need} KB, free ${_hp_free} KB), boot image stays compressed"; return 0; fi
+    rm -rf "$_hp_d.tmp" "$_hp_d"; mkdir -p "$_hp_d.tmp" || return 0
+    if cp -a "$_hp_src"/. "$_hp_d.tmp"/ 2>/dev/null && sync; then
+        _hp_bad=
+        for _hp_f in "$_hp_src"/*; do [ -f "$_hp_f" ] || continue; cmp -s "$_hp_f" "$_hp_d.tmp/${_hp_f##*/}" || { _hp_bad=${_hp_f##*/}; break; }; done
+        if [ -z "$_hp_bad" ] && mv "$_hp_d.tmp" "$_hp_d" && : > "$_hp_d/.complete"; then
+            t "[sqsh] hotboot: uncompressed boot image copy ready (${_hp_need} KB), used from the next start"
+            return 0
+        fi
+    fi
+    rm -rf "$_hp_d.tmp" "$_hp_d"; t "[sqsh] hotboot: copy failed${_hp_bad:+ ($_hp_bad differs)}, boot image stays compressed"
+    return 0
+}
 sqsh_mount() {
     _sq_in_ns=0
     [ "$1" = "--in-ns" ] && _sq_in_ns=1
@@ -141,6 +193,7 @@ sqsh_mount() {
         t "[sqsh] mounted $_sq_img read-only on $R/system ($(cat "$W/sqsh.loop" 2>/dev/null || echo loop))"
     fi
     : > "$W/sqsh.mounted" 2>/dev/null || true
+    sqsh_hot_bind "$_sq_img" "$_sq_in_ns"
 
     # Bind-mount writable RAM copy of build.prop so props_apply / memory.sh work transparently
     if [ -f "$R/system/build.prop" ]; then
@@ -196,6 +249,7 @@ sqsh_mount() {
 
 sqsh_umount() {
     for _mp in \
+        "$R/system/framework/arm" \
         "$R/system/build.prop" \
         "$R/system/usr/keylayout" \
         "$R/system/priv-app/MiniStub/MiniStub.apk" \

@@ -770,7 +770,7 @@ static int cmd_panel(int argc, char **argv) {
     uint16_t gap = (uint16_t)((pad * 2U) / 3U);
     if (gap < 10) gap = 10;
 
-    const unsigned rows = has_warm ? 5U : 4U;
+    const unsigned rows = has_warm ? 6U : 5U;   /* + 反色 / 关闭（#184） */
     uint16_t panel_h = (uint16_t)(hdr_h + pad + rows * btn_h + (rows - 1U) * gap + pad);
     if (panel_h > vh - 20) panel_h = (uint16_t)(vh - 20);
 
@@ -836,7 +836,7 @@ static int cmd_panel(int argc, char **argv) {
         draw_text_px(fbfd, &cfg, hr_x, hdr_ty, hdr_right, true);
     }
 
-    /* Build 2-column button grid (4 rows x 2 cols = 8 buttons; tap outside closes) */
+    /* Build 2-column button grid (5 rows x 2 cols = 10 buttons, 12 with warmth; tap outside closes) */
     bool wifi_on = detect_wifi_on();
     uint16_t col_w = (uint16_t)((panel_w - 2U * pad - gap) / 2U);
     uint16_t x0 = (uint16_t)(panel_x + pad);
@@ -846,10 +846,11 @@ static int cmd_panel(int argc, char **argv) {
     uint16_t y2 = (uint16_t)(y1 + btn_h + gap);
     uint16_t y3 = (uint16_t)(y2 + btn_h + gap);
     uint16_t y4 = (uint16_t)(y3 + btn_h + gap);
+    uint16_t y5 = (uint16_t)(y4 + btn_h + gap);
     /* with a warm light the 暖光 row sits right under 前光, the other rows move down one */
-    uint16_t r1 = has_warm ? y2 : y1, r2 = has_warm ? y3 : y2, r3 = has_warm ? y4 : y3;
+    uint16_t r1 = has_warm ? y2 : y1, r2 = has_warm ? y3 : y2, r3 = has_warm ? y4 : y3, r4 = has_warm ? y5 : y4;
 
-    PanelButton buttons[10] = {
+    PanelButton buttons[12] = {
         { x0, y0, col_w, btn_h, "前光 -",      "Frontlight -",  "fl_down",       0xFF },
         { x1, y0, col_w, btn_h, "前光 +",      "Frontlight +",  "fl_up",         0xFF },
         { x0, r1, col_w, btn_h, "全屏刷新",    "Full Refresh",  "full",          0xFF },
@@ -861,10 +862,13 @@ static int cmd_panel(int argc, char **argv) {
           wifi_on ? "Wi-Fi：开" : "Wi-Fi：关",
           wifi_on ? "Wi-Fi: ON" : "Wi-Fi: OFF",
           wifi_on ? "wifi 0" : "wifi 1", 0xFF },
+        /* 反色（#184：极速面板里加反色），宿主的 invert 命令（cmd.sh，切换 KFB_INVERT）；关闭：只收起面板 */
+        { x0, r4, col_w, btn_h, "反色",        "Invert",        "invert",        0xFF },
+        { x1, r4, col_w, btn_h, "关闭",        "Close",         "close",         0xFF },
         { x0, y1, col_w, btn_h, "暖光 -",      "Warmth -",      "wm_down",       0xFF },
         { x1, y1, col_w, btn_h, "暖光 +",      "Warmth +",      "wm_up",         0xFF },
     };
-    const int nbtn = has_warm ? 10 : 8;
+    const int nbtn = has_warm ? 12 : 10;
 
     for (int i = 0; i < nbtn; i++) {
         draw_button(fbfd, &cfg, &st, &buttons[i], false);
@@ -967,7 +971,7 @@ static int cmd_panel(int argc, char **argv) {
 
     fbink_close(fbfd);
 
-    if (selected_cmd != NULL && cmd_fifo != NULL) {
+    if (selected_cmd != NULL && cmd_fifo != NULL && strcmp(selected_cmd, "close") != 0) {
         write_cmd_fifo(cmd_fifo, selected_cmd);
     }
 

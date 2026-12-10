@@ -698,6 +698,21 @@ mounts_under_ns() { # dir [self]：只查容器命名空间里的挂载
 # 现在绑在容器根下的 $KLIB_MP（不在 /data、/storage、/mnt 下面：vold 重启时会卸 /storage、/mnt 下的挂载），
 # /data/media/0/KindleLibrary 只是指向它的符号链接：递归删除遇到符号链接只删链接本身（installd 用 O_NOFOLLOW / unlinkat）。
 KLIB_MP=/kindle_library
+# 书库最外层照旧可写：传书网页 / 文件管理“传到 Kindle 书库”是用户明确要做的事。Kindle 买的书和它们的侧边数据（Downloads）、
+# 词典（dictionaries）不是 Android 该改的：在容器自己的（已 make-rprivate 的）挂载命名空间里，把 documents 的可写绑定下面这两个
+# 目录各自绑到自身再改成只读（klib_rw 用 rbind 把可写层叠上去，连这两个只读子挂载一起）。Android 的应用读得到，写 / 删 / 改名
+# 都是 EROFS；Kindle 那一侧（宿主命名空间）看不到这些挂载，完全不受影响。chroot 模式（HOSTNS）的挂载就在宿主上，不做。KLIB_PROTECT=0 关掉。
+klib_protect() { # $1 = 容器私有命名空间里 documents 的可写绑定（$R$KLIB_MP / $R$KLIB_FSP）
+    [ "${KLIB_PROTECT:-1}" = 1 ] && [ -z "$HOSTNS" ] || { echo "veradroid: klib: protect skipped (${HOSTNS:+chroot mode}${HOSTNS:-KLIB_PROTECT=$KLIB_PROTECT})" >&2; return 0; }
+    kp_ok=; kp_bad=
+    for kp_d in Downloads dictionaries; do
+        [ -d "$1/$kp_d" ] && [ ! -L "$1/$kp_d" ] || continue
+        mount --bind "$1/$kp_d" "$1/$kp_d" 2>/dev/null || { kp_bad="$kp_bad $kp_d(bind)"; continue; }
+        if mount -o remount,ro,bind "$1/$kp_d" 2>/dev/null; then kp_ok="$kp_ok $kp_d"; else umount "$1/$kp_d" 2>/dev/null; kp_bad="$kp_bad $kp_d(ro)"; fi
+    done
+    echo "veradroid: klib: protect $1:${kp_ok:- none} read-only${kp_bad:+, failed:$kp_bad}" >&2
+    return 0
+}
 klib_link() { # $1 = data 目录（宿主 $SYS/data，或容器里的 $R/data）。成功（链接就位）返回 0
     kl_m=$1/media/0; kl=$kl_m/KindleLibrary
     mkdir -p "$kl_m" 2>/dev/null || return 1

@@ -71,6 +71,38 @@ public class StatusOverlayService extends Service {
         }
     };
 
+    /** 放在哪个角（设置 CLOCK_POS：tr 右上 / tl 左上 / br 右下 / bl 左下，#188：有人想放左下，和微信读书的章节名错开） */
+    static String pos() {
+        try {
+            String p = KfbBridge.readSettings().get("CLOCK_POS");
+            if ("tl".equals(p) || "br".equals(p) || "bl".equals(p)) return p;
+        } catch (Throwable ignored) {
+        }
+        return "tr";
+    }
+
+    static int gravityFor(String p) {
+        int v = p.startsWith("b") ? Gravity.BOTTOM : Gravity.TOP;
+        int h = p.endsWith("l") ? Gravity.LEFT : Gravity.RIGHT;
+        return v | h;
+    }
+
+    private String curPos = "tr";
+
+    /** 位置改了：把已经加上的窗口挪过去 */
+    private void applyPos() {
+        if (!added || view == null || wm == null) return;
+        String p = pos();
+        if (p.equals(curPos)) return;
+        try {
+            WindowManager.LayoutParams lp = (WindowManager.LayoutParams) view.getLayoutParams();
+            lp.gravity = gravityFor(p);
+            wm.updateViewLayout(view, lp);
+            curPos = p;
+        } catch (Throwable ignored) {
+        }
+    }
+
     static boolean enabled() {
         try {
             return "1".equals(KfbBridge.readSettings().get("CLOCK_OVERLAY"));
@@ -171,9 +203,10 @@ public class StatusOverlayService extends Service {
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.RIGHT;
+            lp.gravity = gravityFor(pos());
             lp.x = Math.round(px / 2f);
             lp.y = Math.round(px / 4f);
+            curPos = pos();
             lp.setTitle("MiniClock");
             view.setVisibility(View.GONE);
             lastVis = View.GONE;
@@ -216,6 +249,7 @@ public class StatusOverlayService extends Service {
             stopSelf();
             return;
         }
+        applyPos();
         boolean show = !hiddenByPanel && singleAppOnTop();
         int vis = show ? View.VISIBLE : View.GONE;
         if (show) {

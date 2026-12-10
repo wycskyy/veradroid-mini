@@ -95,7 +95,7 @@ mini_diag_upload() {
         printf 'model=%s submodel=%s version=%s\n' \
             "$(cat "$SYS/model" 2>/dev/null || echo unknown)" \
             "$(type model_sub >/dev/null 2>&1 && model_sub 2>/dev/null || echo unknown)" \
-            "$(cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo 0.1.0)"
+            "$(cat "$VD/build" 2>/dev/null || cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo 0.1.0)"
         # 实际装的版本和启动包里的辅助程序（2026-12-10：KT5 诊断看不出 bin/vdminipanel 为什么不在、是哪个版本）
         echo "=== build / bin ==="
         echo "build=$(cat "$VD/build" 2>/dev/null) ministub=$(ls -la "$SYS/apks/MiniStub.apk" 2>/dev/null | awk '{print $5}')"
