@@ -1169,9 +1169,23 @@ RDME
         type appslim_all >/dev/null 2>&1 && ! ab_stopping && ( appslim_all boot ) </dev/null >>$LOG 2>&1 &
     fi
     # Non-blocking cleanup of stale OTA / Android temp staging files so repeated updates never bloat /data
-    ! ab_stopping && ( ota_temp_cleanup ) </dev/null >>$LOG 2>&1 &
+    ! ab_stopping && ( ota_temp_cleanup; weread_upgrade_cleanup ) </dev/null >>$LOG 2>&1 &
 }
 
+# 微信读书自己下载的升级安装包（#167：升级提示一来就下载几十 MB，存储本来就小）：开机后删掉它目录和“下载”里名字带
+# weread / upgrade / update 的大 .apk（> 5 MB、10 分钟以前的，正在下的不动）。只删安装包，书和数据一律不碰
+weread_upgrade_cleanup() {
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] || return 0
+    wuc_n=0
+    for wuc_d in "$SYS/data/data/com.tencent.weread.eink" "$SYS/data/data/com.tencent.weread" "$SYS/data/media/0/Android/data/com.tencent.weread.eink" "$SYS/data/media/0/Android/data/com.tencent.weread" "$SYS/data/media/0/Download"; do
+        [ -d "$wuc_d" ] || continue
+        for wuc_f in $(find "$wuc_d" -maxdepth 6 -type f \( -iname "*weread*.apk" -o -iname "*upgrade*.apk" -o -iname "*update*.apk" \) -size +5120k -mmin +10 2>/dev/null); do
+            rm -f "$wuc_f" 2>/dev/null && wuc_n=$((wuc_n + 1))
+        done
+    done
+    [ "$wuc_n" -gt 0 ] && t "weread: removed $wuc_n downloaded upgrade package(s)"
+    return 0
+}
 ota_temp_cleanup() {
     [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
         # 只删 30 分钟以前的：Android 起来以后跑，正在装的应用（PackageManager 的 vmdl*.tmp、宿主放的 *.apk）不能删，
