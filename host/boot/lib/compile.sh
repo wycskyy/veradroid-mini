@@ -354,6 +354,7 @@ compile_battery_ok() {
 mem_avail_mb() { awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} /^Cached:/{c=$2} END{print int((a ? a : f + c) / 1024)}' /proc/meminfo; }
 # 前台应用的包名（VeraHome 写的 $X/fg；Mini 单应用模式无 VeraHome，回退为 $SINGLE_APP 避免阅读中途强行编译）
 compile_fg() {
+    [ -n "${CLK:-}" ] && { echo com.veradroid.mini; return 0; }   # 锁屏编译：微信读书已经结束，最前面是锁屏
     _cf=$(head -n 1 $X/fg 2>/dev/null | tr -d '\r ')
     if [ -z "$_cf" ] && type single_app_active >/dev/null 2>&1 && single_app_active; then
         _cf="${SINGLE_APP:-}"
@@ -412,7 +413,7 @@ compile_idle_s() {
     l=$(stat -c %Y $W/lastinput 2>/dev/null) || { echo 999999; return 0; }
     d=$(( $(date +%s) - l )); [ $d -lt 0 ] && d=0; echo $d
 }
-compile_user_active() { [ "$(compile_idle_s)" -lt "${COMPILE_IDLE_S:-300}" ]; }
+compile_user_active() { [ -z "${CLK:-}" ] && [ "$(compile_idle_s)" -lt "${COMPILE_IDLE_S:-300}" ]; }   # 锁屏编译（CLK）时没人能用
 compile_single_core() { [ "${CPU_CORES:-2}" -le 1 ] 2>/dev/null; }
 compile_charging() { [ "$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)" = 1 ]; }
 # 开始编之前要有的可用内存（MB）：dex2oat 编一个大应用（微信读书 ~25 MB dex）要 150–250 MB。
@@ -499,7 +500,9 @@ compile_babysit() { # cmd 的 pid [包]
             compile_babysit_stop foreground "$2" "compile: $2 came to the foreground, stopping its dexopt (will finish after it leaves the foreground)"; : > $W/compile.fgstop.$2
         fi
         # 编着的时候这个应用起了进程（点开了 / 后台服务被拉起）：它拿到的是没写完的 odex，停掉，等它退出再编
-        if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && ! compile_light_run && compile_app_running "$2"; then
+        if [ -n "$2" ] && [ "$CLK" = "$2" ] && compile_app_running "$2"; then
+            adb_sh "am force-stop $2" >/dev/null 2>&1; t "compile: $2 was started during the locked compile, stopped it again"
+        elif [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && ! compile_light_run && compile_app_running "$2"; then
             compile_babysit_stop running "$2" "compile: $2 started while it was being compiled, stopping its dexopt (will finish after it exits)"
         fi
         # 用户在用、内存紧：停掉，等空闲再编
@@ -507,7 +510,7 @@ compile_babysit() { # cmd 的 pid [包]
             compile_babysit_stop busy "$2" "compile: device in use and only $(mem_avail_mb) MB available, stopping dexopt of $2 (will retry when idle)"
         fi
         # 单核老机型（KT4 / PW3 / PW4 等）：编译中途用户开始活跃触屏时主动让出唯一核心，等空闲再续编（原有 odex 由 compile_keep_* 保着）
-        if [ -n "$2" ] && [ -z "$killed" ] && compile_single_core && [ "$(compile_idle_s)" -lt "${COMPILE_SINGLE_ACTIVE_S:-30}" ]; then
+        if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$CLK" ] && compile_single_core && [ "$(compile_idle_s)" -lt "${COMPILE_SINGLE_ACTIVE_S:-30}" ]; then
             compile_babysit_stop busy "$2" "compile: single-core device in active use, pausing dexopt of $2 (will retry when idle)"
         fi
         # 自己的超时（dex2oat 自带的 9.5 分钟看门狗已用 --no-watch-dog 关掉）：默认 540 秒，必须小于 PackageManager 的 10 分钟看门狗。
@@ -729,7 +732,8 @@ compile_one() { # pkg mode force
     # 不和前台抢 CPU）；512 MB 机型一律单线程。COMPILE_THREADS 可以强制指定。编完恢复。
     thr=${COMPILE_THREADS:-}
     if [ -z "$thr" ]; then
-        if lowmem_ram || compile_user_active || ! compile_charging; then thr=1; fi
+        if [ -n "$CLK" ]; then lowmem_ram && thr=1     # 锁屏编译：没人在用，用全部线程尽快编完（512 MB 机型仍单线程，省内存）
+        elif lowmem_ram || compile_user_active || ! compile_charging; then thr=1; fi
     fi
     othr=$(adb_sh "getprop dalvik.vm.dex2oat-threads" 2>/dev/null | tr -d '\r\n')
     [ -n "$thr" ] && { [ -f $W/compile.orig_thr ] || printf '%s' "$othr" > $W/compile.orig_thr; adb_sh "setprop dalvik.vm.dex2oat-threads $thr" >/dev/null 2>&1; }
@@ -828,10 +832,60 @@ compile_ss_settling() {
     case "$css_up" in ''|*[!0-9]*) return 1 ;; esac
     [ $((css_up - css_st / 100)) -lt "${COMPILE_SS_SETTLE_S:-120}" ]
 }
+# 微信读书预编译锁屏（COMPILE_LOCK=1，默认开；2026-12-10 用户要求）：微信读书要编的时候不再等“空闲 / 不在前台”，
+# 而是马上盖一层全屏锁（MiniStub 的 CompileLockService 读 $X/ctl/compile.lockui），结束微信读书、用全部线程编，
+# 锁屏上显示进度、已用时间和预计剩余时间；编完撤锁、桌面再把微信读书打开。
+# 以前的做法（用着不编、等空闲）在老机型上常常一整天都编不完，用户一直用着没编好的微信读书，还不知道在干什么。
+# 不锁的情况：电量低（compile_battery_ok 不过）、Android 冻着（回到 Kindle / 屏保）、系统刚启动那两分钟。
+# “回 Kindle”手势在宿主处理，锁着也能回去；回来以后接着编、接着锁。
+CLK=
+compile_lock_pkg() { # pkg：要锁屏编的包
+    [ "${COMPILE_LOCK:-1}" = 1 ] || return 1
+    case "$1" in com.tencent.weread.eink|com.tencent.weread) return 0 ;; esac
+    return 1
+}
+compile_lock_worth() { # pkg flag：真的要在机器上编（下面主循环会跳过的情况不锁，免得白白结束微信读书）
+    compile_lock_pkg "$1" && compile_needed "$1" "$2" || return 1
+    clw_m=$(compile_pkg_mode "$1" "$(compile_mode)")
+    clw_f=$(odex_filter "$1")
+    if [ "$2" != force ] && [ "$2" != stale ] && compile_done_filter "$clw_f" "$clw_m" && [ ! -f "$W/compile.nocode.$1" ]; then return 1; fi
+    case "$clw_m" in interpret-only|verify-at-runtime) [ -n "$clw_f" ] && [ ! -f "$W/compile.nocode.$1" ] && return 1 ;; esac
+    return 0
+}
+compile_lock_est() { # pkg filter -> 预计秒数：这台机器上次编同一个包、同一个过滤器成功用的时间；没有记录按 dex 大小估
+    cle_s=$(awk -v p="$1" -v m="$2" '$1 == p && $3 == "ok" && $4 == m { s = $5 } END { sub(/s$/, "", s); print s + 0 }' $CLOG 2>/dev/null)
+    [ "${cle_s:-0}" -ge 20 ] 2>/dev/null && { echo "$cle_s"; return 0; }
+    cle_m=$(compile_dex_mb "$1" 2>/dev/null); [ "${cle_m:-0}" -gt 1 ] 2>/dev/null || cle_m=25
+    case "$2" in speed) cle_k=8 ;; speed-profile) cle_k=4 ;; *) cle_k=2 ;; esac
+    compile_single_core && cle_k=$((cle_k * 2))
+    echo $((cle_m * cle_k + 20))
+}
+compile_lock_write() { # KEY=value...（stage start est msg）
+    [ -d $X/ctl ] || return 0
+    clw_h=; type sp_escape_hint >/dev/null 2>&1 && clw_h=$(sp_escape_hint)
+    { printf '%s\n' "$@"; [ -n "$clw_h" ] && echo "hint=也可以${clw_h#想退出：}"; } > $X/ctl/.compile.lockui.$$ 2>/dev/null &&
+        chmod 644 $X/ctl/.compile.lockui.$$ && mv -f $X/ctl/.compile.lockui.$$ $X/ctl/compile.lockui
+}
+compile_lock_begin() { # pkg：盖上锁屏、结束微信读书
+    CLK=$1
+    compile_lock_write stage=wait "start=$(date +%s)" "msg=马上开始"
+    adb_sh "am startservice -n com.veradroid.mini/.CompileLockService" >/dev/null 2>&1
+    # 回到桌面（Kiosk 看到锁就不再打开微信读书），再结束它：编的时候它不能有进程，否则拿到的是半截的代码
+    adb_sh "am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10000000" >/dev/null 2>&1
+    adb_sh "am force-stop $1" >/dev/null 2>&1
+    clb_i=0; while compile_app_running "$1" && [ $clb_i -lt 10 ]; do sleep 1; clb_i=$((clb_i + 1)); done
+    t "compile: locked the screen to compile $1 (app stopped$(compile_app_running "$1" && echo ", still has a process"))"
+}
+compile_lock_end() { # 撤锁（锁屏服务看到文件没了自己收起，再叫桌面打开微信读书）
+    [ -n "$CLK" ] || [ -f $X/ctl/compile.lockui ] || return 0
+    rm -f $X/ctl/compile.lockui
+    [ -n "$CLK" ] && t "compile: unlocked the screen after $CLK"
+    CLK=
+}
 compile_worker() {
     cw_pid=$$; read -r cw_pid _ < /proc/self/stat 2>/dev/null || cw_pid=$(sh -c 'echo $PPID' 2>/dev/null || echo $$)
     echo "$cw_pid" > $W/compile.pid
-    trap '[ "$(cat $W/compile.pid 2>/dev/null)" = "'"$cw_pid"'" ] && { compile_props_restore; rm -f $W/compile.pid; rm -rf $W/compile.lock; }' EXIT
+    trap '[ "$(cat $W/compile.pid 2>/dev/null)" = "'"$cw_pid"'" ] && { compile_props_restore; rm -f $W/compile.pid $X/ctl/compile.lockui; rm -rf $W/compile.lock; }' EXIT
     compile_props_restore
     compile_keep_cleanup
     # 云端预编译（slim.sh aot_fetch_pkg）下载 / 解压到一半被打断（返回 Kindle、关机、Android 停了）留在系统盘上的
@@ -857,15 +911,27 @@ compile_worker() {
         fi
         rm -f $W/compile.settle
         # 冻结（回到 Kindle / 屏保 / 空闲冻结）时 Android 里的命令会一直卡住：等解冻
-        if [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ]; then compile_status state=waiting reason=frozen "index=$idx" "total=$(cat $W/compile.total)" "last=$last"; compile_nap 30 || break; continue; fi
-        if ! compile_battery_ok; then compile_status state=paused reason=battery "index=$idx" "total=$(cat $W/compile.total)" "last=$last" "msg=电量低，应用优化暂停：充电或电量回到 $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20) % 以上会继续（没优化完的应用会慢一些）"; t "compile: paused (battery $(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)%, not charging, need $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20)%)"; compile_nap 300 || break; continue; fi
+        if [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ]; then compile_lock_end; compile_status state=waiting reason=frozen "index=$idx" "total=$(cat $W/compile.total)" "last=$last"; compile_nap 30 || break; continue; fi
+        if ! compile_battery_ok; then compile_lock_end; compile_status state=paused reason=battery "index=$idx" "total=$(cat $W/compile.total)" "last=$last" "msg=电量低，应用优化暂停：充电或电量回到 $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20) % 以上会继续（没优化完的应用会慢一些）"; t "compile: paused (battery $(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)%, not charging, need $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20)%)"; compile_nap 300 || break; continue; fi
         tot=$(cat $W/compile.total 2>/dev/null)
+        # 微信读书要编：锁屏、放到队首，下面那些“在用 / 前台 / 单核在用”的等待都不用了（CLK 时 compile_user_active 为假、前台是锁屏）
+        if [ -z "$CLK" ]; then
+            cw_lp=$(while read -r cl_p cl_f; do compile_lock_worth "$cl_p" "$cl_f" && { echo "$cl_p"; break; }; done < $CQ)
+            if [ -n "$cw_lp" ] && ! alive $W/aot.pid; then
+                cw_ll=$(grep "^$cw_lp\( \|\$\)" $CQ | head -n 1)
+                { echo "$cw_ll"; grep -v "^$cw_lp\( \|\$\)" $CQ; } > $CQ.tmp && mv -f $CQ.tmp $CQ
+                rm -f $W/compile.needidle $W/compile.fgstop.$cw_lp $W/compile.runwait.$cw_lp
+                compile_lock_begin "$cw_lp"
+            fi
+        elif ! grep -q "^$CLK\( \|\$\)" $CQ; then
+            compile_lock_end
+        fi
         # 上次因为“在用 + 内存紧”停过：等用户不用了（COMPILE_IDLE_S 秒没摸屏）再开始，免得开了又停
         if [ -f $W/compile.needidle ] && compile_user_active; then
             compile_status state=waiting reason=你在用机器，等空闲时再优化 code=busy "index=$idx" "total=$tot" "last=$last" "msg=你在用机器，等空闲时再优化"; compile_nap 30 || break; continue
         fi
         # 单核老机型（KT4 / PW3 / PW4 等）：用户在活跃触屏时暂缓启动 dex2oat，避免抢占唯一核心导致界面卡顿
-        if compile_single_core && [ "$(compile_idle_s)" -lt "${COMPILE_SINGLE_IDLE_S:-120}" ]; then
+        if [ -z "$CLK" ] && compile_single_core && [ "$(compile_idle_s)" -lt "${COMPILE_SINGLE_IDLE_S:-120}" ]; then
             compile_status state=waiting reason=你在用机器，等空闲时再优化 code=busy "index=$idx" "total=$tot" "last=$last" "msg=你在用机器，等空闲时再优化"; compile_nap 30 || break; continue
         fi
         # 桌面 / 输入法的 speed 编译（afterboot.sh 的 home_aot）在跑：一次只编一个，等它做完
@@ -943,13 +1009,18 @@ compile_worker() {
         # 叫停后会以 force 重新排队，以前 force 一律不取，于是一直本地编、一直被叫停，微信读书一整天解释执行（老机型完整版
         # 0.9.76 诊断 G090G1 12-08：过了一天才偶然装上云端包）。有编译代码时（odex 头是 speed 等）照旧只在不 force 时取。
         cf_nc=; case "$(odex_filter "$pkg")" in ''|interpret-only|verify-none|verify-at-runtime|verify-profile) cf_nc=1 ;; esac
+        [ "$CLK" = "$pkg" ] && compile_lock_write stage=download "start=$(date +%s)"
         if { [ -n "$cf_nc" ] || { [ "${force:-}" != force ] && [ "${force:-}" != stale ]; }; } && type aot_fetch_pkg >/dev/null 2>&1 && aot_fetch_pkg "$pkg"; then
             echo "$pkg ok 0" > $W/compile.last
+            [ "$CLK" = "$pkg" ] && compile_lock_end
             continue
         fi
+        [ "$CLK" = "$pkg" ] && compile_lock_write stage=compile "start=$(date +%s)" "est=$(compile_lock_est "$pkg" "$pmode")"
         compile_status state=running "pkg=$pkg" "index=$idx" "total=$tot" "last=$last" "filter=$pmode"
         compile_one "$pkg" "$pmode"
+        [ "$CLK" = "$pkg" ] && compile_lock_end
     done
+    compile_lock_end
     [ -n "$gaveup" ] && return 0
     compile_status state=idle "last=$(cat $W/compile.last 2>/dev/null)" "done=$idx"
     # 一批结束：计数清零（下一批从 1/1 开始）

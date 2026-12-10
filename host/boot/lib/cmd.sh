@@ -81,7 +81,7 @@ panel_anim_restore() {
 }
 # panelclean open|layout|close [x y w h]（MiniPanelActivity 报的屏幕像素）：显示桥按局部快刷画面板，底下的书字会从面板里透出来、
 # 关掉以后面板的框留着影子，全刷也只能在关掉面板以后做（#144 KPW3 0.4.58 的照片）。等显示桥把这一块画完（开 / 变大小 0.5 秒，
-# 关 0.8 秒），用 FBInk 对这块做一次 GC16 整块刷新：只闪面板这一块，一次。关的时候顺带恢复翻页动画。
+# 关 0.8 秒），用 FBInk 对这块做一次整块刷新（开 / 变大小用不闪的 GL16，关的时候非极速档用 GC16）。关的时候顺带恢复翻页动画。
 # 屏幕转过（KFB_ROTATE 不是 0）时 Android 的坐标和帧缓冲对不上：整屏刷。屏保 / 冻结 / 面板又开了（close 之后马上 open）时不刷。
 panel_clean() {
     pc_ph=$1; shift
@@ -102,9 +102,13 @@ panel_clean() {
                 [ $(( $1 + $3 )) -gt "$viewWidth" ] && set -- "$1" "$2" $(( viewWidth - $1 )) "$4"
                 [ $(( $2 + $4 )) -gt "$viewHeight" ] && set -- "$1" "$2" "$3" $(( viewHeight - $2 ))
             fi
-            if [ "${KFB_ROTATE:-0}" != 0 ]; then "$FBINK" -q -s -W GC16 -f >/dev/null 2>&1
-            else "$FBINK" -q -s "top=$2,left=$1,width=$3,height=$4" -W GC16 -f >/dev/null 2>&1; fi
-            t "panel: GC16 clean of ${3}x${4}+${1}+${2} ($pc_ph)" >> "$LOG" 2>/dev/null
+            # 0.4.60 用的是 GC16 -f（强制闪屏）：开 / 变大小 / 关各闪一次，KPW3 极速档用户反馈“面板一直闪”。现在开和变大小用不闪的 GL16
+            # （残影照样清掉），关的时候非极速档用 GC16（不加 -f），极速档也用 GL16
+            pc_sm=$(sed -n 's/^KFB_SMOOTH=//p' "$SYS/settings.app" 2>/dev/null | tail -1); [ -n "$pc_sm" ] || pc_sm=$(sed -n 's/^KFB_SMOOTH=//p' "$SYS/settings.conf" 2>/dev/null | tail -1)
+            pc_wf=GL16; [ "$pc_ph" = close ] && [ "${pc_sm:-${KFB_SMOOTH:-3}}" != 4 ] && pc_wf=GC16
+            if [ "${KFB_ROTATE:-0}" != 0 ]; then "$FBINK" -q -s -W $pc_wf >/dev/null 2>&1
+            else "$FBINK" -q -s "top=$2,left=$1,width=$3,height=$4" -W $pc_wf >/dev/null 2>&1; fi
+            t "panel: $pc_wf clean of ${3}x${4}+${1}+${2} ($pc_ph)" >> "$LOG" 2>/dev/null
         fi
         [ "$pc_ph" = close ] && [ -f "$W/panel.closed" ] && panel_anim_restore
     ) </dev/null >/dev/null 2>&1 3>&- &

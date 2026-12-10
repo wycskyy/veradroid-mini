@@ -1174,8 +1174,10 @@ RDME
 
 ota_temp_cleanup() {
     [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
-        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
-        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+        # 只删 30 分钟以前的：Android 起来以后跑，正在装的应用（PackageManager 的 vmdl*.tmp、宿主放的 *.apk）不能删，
+        # 以前一律删，开机后几分钟内装的应用会 "Failed rename" 装不上（KT3 模拟器 2026-12-10：微信读书 dexopt 到一半目录没了）
+        find "$SYS/data/app" -maxdepth 1 -name "vmdl*.tmp" -mmin +30 -exec rm -rf {} \; 2>/dev/null || true
+        find "$SYS/data/local/tmp" -maxdepth 1 \( -name "*.apk" -o -name "*.tar.gz" \) -mmin +30 -exec rm -f {} \; 2>/dev/null || true
     }
     [ -n "${VD:-}" ] && {
         rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true

@@ -48,6 +48,10 @@ final class KfbBridge {
         return readKv(SETTINGS_FILE);
     }
 
+    static Map<String, String> readKvFile(File f) {
+        return readKv(f);
+    }
+
     static Map<String, String> readStatus() {
         return readKv(STATUS_FILE);
     }

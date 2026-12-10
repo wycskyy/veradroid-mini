@@ -96,6 +96,10 @@ mini_diag_upload() {
             "$(cat "$SYS/model" 2>/dev/null || echo unknown)" \
             "$(type model_sub >/dev/null 2>&1 && model_sub 2>/dev/null || echo unknown)" \
             "$(cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo 0.1.0)"
+        # 实际装的版本和启动包里的辅助程序（2026-12-10：KT5 诊断看不出 bin/vdminipanel 为什么不在、是哪个版本）
+        echo "=== build / bin ==="
+        echo "build=$(cat "$VD/build" 2>/dev/null) ministub=$(ls -la "$SYS/apks/MiniStub.apk" 2>/dev/null | awk '{print $5}')"
+        ls -la "$VD/bin" 2>&1 || true
         echo "=== df -h ==="
         df -h /mnt/base-us "$SYS" 2>&1 || true
         # 系统盘被谁占了（反馈“每次升级后剩余空间变小”时要看）：顶层、data 下、应用和 dalvik-cache 各取最大的几项，单位 KB

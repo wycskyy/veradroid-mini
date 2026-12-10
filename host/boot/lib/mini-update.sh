@@ -505,6 +505,16 @@ mini_update_run() {
 
     # 2. Compare remote build against local $VD/build
     _mu_local=$(head -n 1 "$VD/build" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+    # 版本一样、但启动包里的辅助程序不在或不能执行（KT5 诊断 #975 2026-12-10：0.4.61 上 bin/vdminipanel 不在，封面屏保一直退回 Kindle 自带的图，
+    # 原生面板也没有）：先补执行权限；还是不行就照常重新套一次启动包（每个版本只试一次，免得包里本来就没有时每次都下载）
+    if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ]; then
+        [ -f "$VD/bin/vdminipanel" ] && [ ! -x "$VD/bin/vdminipanel" ] && chmod 755 "$VD/bin/vdminipanel" 2>/dev/null
+        if [ ! -x "$VD/bin/vdminipanel" ] && [ ! -f "$VD/state/mu.repair.$_mu_build" ]; then
+            mkdir -p "$VD/state" 2>/dev/null; : > "$VD/state/mu.repair.$_mu_build" 2>/dev/null
+            type t >/dev/null 2>&1 && t "mini-update: $_mu_build installed but bin/vdminipanel is missing, re-applying the boot bundle"
+            _mu_local=
+        fi
+    fi
     if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ]; then
         mini_update_sync_sqsh "$_mu_manifest" || true
         mini_update_aot_here "$_mu_manifest"
@@ -738,8 +748,10 @@ mini_update_run() {
     _mu_cleanup
     # Clean stale OTA / Android temp staging files so repeated updates never accumulate bloat
     [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
-        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
-        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+        # 只删 30 分钟以前的：Android 起来以后跑，正在装的应用（PackageManager 的 vmdl*.tmp、宿主放的 *.apk）不能删，
+        # 以前一律删，开机后几分钟内装的应用会 "Failed rename" 装不上（KT3 模拟器 2026-12-10：微信读书 dexopt 到一半目录没了）
+        find "$SYS/data/app" -maxdepth 1 -name "vmdl*.tmp" -mmin +30 -exec rm -rf {} \; 2>/dev/null || true
+        find "$SYS/data/local/tmp" -maxdepth 1 \( -name "*.apk" -o -name "*.tar.gz" \) -mmin +30 -exec rm -f {} \; 2>/dev/null || true
     }
     [ -n "${VD:-}" ] && {
         rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true

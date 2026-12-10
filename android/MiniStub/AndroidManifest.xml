@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.veradroid.mini"
-    android:versionCode="15"
-    android:versionName="0.3.3">
+    android:versionCode="16"
+    android:versionName="0.3.4">
 
     <uses-sdk
         android:minSdkVersion="25"
@@ -49,6 +49,12 @@
             android:launchMode="singleTask"
             android:taskAffinity="com.veradroid.mini.panel"
             android:excludeFromRecents="true"
+            android:directBootAware="true"
+            android:exported="true" />
+
+        <!-- 微信读书预编译时的全屏锁（宿主 compile.sh 的 COMPILE_LOCK） -->
+        <service
+            android:name=".CompileLockService"
             android:directBootAware="true"
             android:exported="true" />
 

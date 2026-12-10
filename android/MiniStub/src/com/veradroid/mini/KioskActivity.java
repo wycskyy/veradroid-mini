@@ -56,6 +56,11 @@ public class KioskActivity extends Activity {
 
     private void tryLaunchNow(boolean allowPrompt) {
         if (mLaunched) return;
+        // 微信读书正在预编译（宿主 COMPILE_LOCK）：先不打开它，盖上锁屏；编完锁屏服务会再叫一次桌面
+        if (CompileLockService.locked()) {
+            CompileLockService.start(this);
+            return;
+        }
         if (!isUserUnlockedSafe()) {
             registerUnlockReceiver();
             if (!isUserUnlockedSafe()) {
