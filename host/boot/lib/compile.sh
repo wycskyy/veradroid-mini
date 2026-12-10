@@ -844,8 +844,26 @@ compile_lock_pkg() { # pkg：要锁屏编的包
     case "$1" in com.tencent.weread.eink|com.tencent.weread) return 0 ;; esac
     return 1
 }
+# 上一次给这个安装锁屏编译没有正常结束（日志里最后一条“locked the screen to compile <包>”后面没有对应的“unlocked”：中途退回了 Kindle、
+# Android 没了、机器重启）：这个安装不再锁屏，回到以前那样在后台等空闲编。否则每次进来都锁、都在同一处退出，人就进不去了
+# （2026-12-10 群 #417：KPW3 0.4.64 改版微读没有云端包，本地编到 16% 就退回 Kindle，两次以后“现在进不去了”）。
+# 记号写在系统盘上（按安装目录，重新安装 / 更新后的新安装照常锁屏）；锁屏上点“回到 Kindle”算正常结束（cmd.sh 先记一条 unlocked）。
+compile_lock_failed_before() { # pkg
+    clf_d=$(app_dir "$1") || return 1
+    [ "$(cat "$SYS/data/.vd-compile.nolock.$1" 2>/dev/null)" = "$clf_d" ] && return 0
+    clf_l=$(grep -a "compile: locked the screen to compile $1\|compile: unlocked the screen after $1" "$LOG" 2>/dev/null | tail -n 1)
+    case "$clf_l" in
+        *"locked the screen to compile"*)
+            echo "$clf_d" > "$SYS/data/.vd-compile.nolock.$1" 2>/dev/null
+            # 写到 stderr：这个函数在 cw_lp=$(...) 里被调用，t 写 stdout 会混进挑出来的包名（PW4 模拟器：锁屏的“包名”成了这行日志）
+            t "compile: the last locked compile of $1 did not finish (${clf_l%%]*}]), not locking the screen for this install again" >&2
+            return 0 ;;
+    esac
+    return 1
+}
 compile_lock_worth() { # pkg flag：真的要在机器上编（下面主循环会跳过的情况不锁，免得白白结束微信读书）
     compile_lock_pkg "$1" && compile_needed "$1" "$2" || return 1
+    compile_lock_failed_before "$1" && return 1
     clw_m=$(compile_pkg_mode "$1" "$(compile_mode)")
     clw_f=$(odex_filter "$1")
     if [ "$2" != force ] && [ "$2" != stale ] && compile_done_filter "$clw_f" "$clw_m" && [ ! -f "$W/compile.nocode.$1" ]; then return 1; fi
@@ -868,17 +886,23 @@ compile_lock_write() { # KEY=value...（stage start est msg）
 }
 compile_lock_begin() { # pkg：盖上锁屏、结束微信读书
     CLK=$1
-    compile_lock_write stage=wait "start=$(date +%s)" "msg=马上开始"
+    compile_lock_write stage=wait "start=$(date +%s)" "msg=马上开始" "pkg=$1"
     adb_sh "am startservice -n com.veradroid.mini/.CompileLockService" >/dev/null 2>&1
     # 回到桌面（Kiosk 看到锁就不再打开微信读书），再结束它：编的时候它不能有进程，否则拿到的是半截的代码
     adb_sh "am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10000000" >/dev/null 2>&1
     adb_sh "am force-stop $1" >/dev/null 2>&1
     clb_i=0; while compile_app_running "$1" && [ $clb_i -lt 10 ]; do sleep 1; clb_i=$((clb_i + 1)); done
+    # 编的时候不进屏保（群 #412/#413）：没人碰机器，Kindle 过一会儿就进屏保，Android 一冻编译就停，好几分钟的编译要拖很久。
+    # 原来是 0 才改成 1，原值记在 $W/compile.pss，撤锁 / 回 Kindle / 停止时改回（stop.sh 也认它，免得一直不睡耗电）
+    if [ ! -f $W/compile.pss ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null)" = 0 ]; then
+        echo 0 > $W/compile.pss; vd_timeout 5 lipc-set-prop -i com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1
+    fi
     t "compile: locked the screen to compile $1 (app stopped$(compile_app_running "$1" && echo ", still has a process"))"
 }
 compile_lock_end() { # 撤锁（锁屏服务看到文件没了自己收起，再叫桌面打开微信读书）
     [ -n "$CLK" ] || [ -f $X/ctl/compile.lockui ] || return 0
     rm -f $X/ctl/compile.lockui
+    [ -f $W/compile.pss ] && { vd_timeout 5 lipc-set-prop -i com.lab126.powerd preventScreenSaver "$(cat $W/compile.pss)" >/dev/null 2>&1; rm -f $W/compile.pss; }
     [ -n "$CLK" ] && t "compile: unlocked the screen after $CLK"
     CLK=
 }
@@ -1009,13 +1033,13 @@ compile_worker() {
         # 叫停后会以 force 重新排队，以前 force 一律不取，于是一直本地编、一直被叫停，微信读书一整天解释执行（老机型完整版
         # 0.9.76 诊断 G090G1 12-08：过了一天才偶然装上云端包）。有编译代码时（odex 头是 speed 等）照旧只在不 force 时取。
         cf_nc=; case "$(odex_filter "$pkg")" in ''|interpret-only|verify-none|verify-at-runtime|verify-profile) cf_nc=1 ;; esac
-        [ "$CLK" = "$pkg" ] && compile_lock_write stage=download "start=$(date +%s)"
+        [ "$CLK" = "$pkg" ] && compile_lock_write stage=download "start=$(date +%s)" "pkg=$pkg"
         if { [ -n "$cf_nc" ] || { [ "${force:-}" != force ] && [ "${force:-}" != stale ]; }; } && type aot_fetch_pkg >/dev/null 2>&1 && aot_fetch_pkg "$pkg"; then
             echo "$pkg ok 0" > $W/compile.last
             [ "$CLK" = "$pkg" ] && compile_lock_end
             continue
         fi
-        [ "$CLK" = "$pkg" ] && compile_lock_write stage=compile "start=$(date +%s)" "est=$(compile_lock_est "$pkg" "$pmode")"
+        [ "$CLK" = "$pkg" ] && compile_lock_write stage=compile "start=$(date +%s)" "est=$(compile_lock_est "$pkg" "$pmode")" "pkg=$pkg"
         compile_status state=running "pkg=$pkg" "index=$idx" "total=$tot" "last=$last" "filter=$pmode"
         compile_one "$pkg" "$pmode"
         [ "$CLK" = "$pkg" ] && compile_lock_end

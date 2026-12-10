@@ -9,7 +9,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -44,6 +46,23 @@ public class StatusOverlayService extends Service {
     private String lastText = "";
     private int lastVis = -1;
     private boolean receiverOn = false;
+
+    // 自己按整分钟再走一次：Android 冻着（空闲冻结 / 屏保）时错过的 TIME_TICK 不会补发，解冻后要等到下一个整分钟才更新，
+    // 用户看到的时间比面板上慢一分钟（群 #391～#393 KPW3）。Handler 的到点时间在冻结期间照样过去，一解冻马上就跑
+    private final Handler minuteHandler = new Handler(Looper.getMainLooper());
+    private final Runnable minuteTick = new Runnable() {
+        @Override
+        public void run() {
+            update();
+            scheduleMinute();
+        }
+    };
+
+    private void scheduleMinute() {
+        minuteHandler.removeCallbacks(minuteTick);
+        long now = System.currentTimeMillis();
+        minuteHandler.postDelayed(minuteTick, 60000L - (now % 60000L) + 300L);
+    }
 
     private final BroadcastReceiver tick = new BroadcastReceiver() {
         @Override
@@ -103,11 +122,13 @@ public class StatusOverlayService extends Service {
         }
         hiddenByPanel = ACTION_HIDE.equals(a);
         update();
+        scheduleMinute();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        minuteHandler.removeCallbacks(minuteTick);
         if (receiverOn) {
             try {
                 unregisterReceiver(tick);
@@ -135,7 +156,9 @@ public class StatusOverlayService extends Service {
             view = new TextView(this);
             view.setTextSize(TypedValue.COMPLEX_UNIT_PX, px);
             view.setTextColor(Color.BLACK);
-            view.setBackgroundColor(Color.WHITE);
+            // 底色透明（话题 #66：白底块盖在书页角上很显眼）；黑字外加一圈白色光晕，压在正文上也看得清
+            view.setBackgroundColor(Color.TRANSPARENT);
+            view.setShadowLayer(Math.max(3f, px / 5f), 0f, 0f, Color.WHITE);
             view.setIncludeFontPadding(false);
             int pad = Math.round(px / 4f);
             view.setPadding(pad * 2, pad, pad * 2, pad);

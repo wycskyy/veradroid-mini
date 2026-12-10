@@ -602,7 +602,10 @@ cmd_listen() {
             [ $trusted = 1 ] || [ $_need = 0 ] || { t "cmd: '$c' refused from the FIFO (writable by every app; needs the host secret)"; continue; } ;;
         esac
         case "$c" in
-        exit)    do_exit ;;
+        exit)    # 锁屏编译中用户自己回 Kindle（锁屏上的按钮 / 手势）：记一条正常结束，下次进来照常锁屏接着编（compile.sh compile_lock_failed_before）
+                 _ce_p=$(sed -n 's/^pkg=//p' "$X/ctl/compile.lockui" 2>/dev/null)
+                 [ -n "$_ce_p" ] && t "compile: unlocked the screen after $_ce_p (user went back to Kindle, will continue next time)"
+                 do_exit ;;
         usbswitch) type usb_switch >/dev/null 2>&1 && usb_switch ;;   # 插线提示里点了“切换”：回到 Kindle 进 USB 传输（usb.sh）
         usbnoask)  type usb_noask >/dev/null 2>&1 && usb_noask ;;     # 插线提示里点了“不再询问”
         stop)    do_stop ;;

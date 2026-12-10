@@ -116,6 +116,24 @@ mini_diag_upload() {
         [ -r "$X/settings" ] && cat "$X/settings" 2>/dev/null || true
     } > "$_md_stage/sysinfo.txt" 2>/dev/null || true
 
+    # 2b. 崩溃 / 无响应记录：Mini 开机后为了省电把 logd 停了（afterboot.sh [energy]），诊断里的 logcat 一直是 "logcat read failure"，
+    # 用户报“微信读书闪退 / 进不去”时什么证据都没有（2026-12-10 KPW3 / KPW4 / K7 多人）。system_server 把每次应用崩溃 / ANR 写进
+    # /data/system/dropbox，原生崩溃写 tombstone，都不靠 logd：宿主直接从系统盘上拷最近的几份（Android 冻着也能拷）
+    if [ -d "$SYS/data/system/dropbox" ]; then
+        mkdir -p "$_md_stage/dropbox" 2>/dev/null
+        for _md_f in $(ls -t "$SYS/data/system/dropbox" 2>/dev/null | grep -E '^((data_app|system_app)_(crash|anr|native_crash)|system_server_(crash|anr|watchdog|wtf)|SYSTEM_TOMBSTONE)@' | head -n 12); do
+            cp "$SYS/data/system/dropbox/$_md_f" "$_md_stage/dropbox/" 2>/dev/null || true
+        done
+        ls -lt "$SYS/data/system/dropbox" 2>/dev/null | head -n 40 > "$_md_stage/dropbox/index.txt"
+    fi
+    [ -f "$SYS/data/anr/traces.txt" ] && tail -n 600 "$SYS/data/anr/traces.txt" > "$_md_stage/anr-traces.txt" 2>/dev/null
+    if [ -d "$SYS/data/tombstones" ]; then
+        mkdir -p "$_md_stage/tombstones" 2>/dev/null
+        for _md_f in $(ls -t "$SYS/data/tombstones" 2>/dev/null | head -n 3); do
+            head -c 65536 "$SYS/data/tombstones/$_md_f" > "$_md_stage/tombstones/$_md_f" 2>/dev/null || true
+        done
+    fi
+
     # 3. Android container snapshot (best-effort, bounded timeout)
     _md_pid=$(cat "$W/pid" 2>/dev/null || true)
     if [ -n "$_md_pid" ] && kill -0 "$_md_pid" 2>/dev/null && [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ]; then

@@ -18,6 +18,11 @@ touch_setup() {
 
 display_prepare() {
     rm -rf $X; mkdir -p $X/ctl
+    # 面板里的开关存在系统盘上（nativepanel.sh），$X 每次启动都是新的：拷一份过来，否则 MiniStub 面板读不到、按默认显示成“开”
+    # （#389 KPW3：关掉封面屏保后，每次启动 Mini 面板上又是“封面屏保：开”）
+    for _dp_k in weread-cover native-panel; do
+        [ -r "$SYS/$_dp_k" ] && cp "$SYS/$_dp_k" "$X/$_dp_k" 2>/dev/null && chmod 644 "$X/$_dp_k" 2>/dev/null
+    done
     if [ -x "$FBINK" ]; then
         eval "$($FBINK -e 2>/dev/null)"
     else

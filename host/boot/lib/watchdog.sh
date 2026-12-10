@@ -396,6 +396,9 @@ single_app_guard() {
     [ -f "$W/booted" ] && [ -f "$W/single_app.started" ] || return 0
     [ -f "$X/ctl/installing.apk" ] || [ -f /dev/kfb/ctl/installing.apk ] && return 0
     [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/idlefz" ] || [ -f "$W/restarting" ] || [ -d "$W/exiting" ] && return 0
+    # 预编译锁屏（compile.sh COMPILE_LOCK）：微信读书是故意停掉的，编完锁屏服务会叫桌面重新打开它。以前这里当成“意外死掉”去拉起，
+    # 编译那边又把它停掉，5 分钟里三次就整个退回 Kindle（反馈 #162 KPW3 0.4.62：55 MB 的微读单核要编好几分钟，每次都在中途退回）
+    [ -f "$X/ctl/compile.lockui" ] && return 0
     if pidof "$SINGLE_APP" >/dev/null 2>&1; then
         [ -f "$W/single_app.seen" ] || : > "$W/single_app.seen"
         alive $W/vdd.pid || { type single_app_protect >/dev/null 2>&1 && single_app_protect; }
