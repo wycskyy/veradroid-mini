@@ -1,0 +1,2 @@
+vdloop.ko + zram.ko (lz4) for KT3 3.10.53-lab126: Amazon Kindle_src_5.16.2.1.1 linux-3.10.53 + device config (kt3/amz, as binder).
+zram.ko = staging zram + zsmalloc in one module (build-kt3-extra.sh) + lz4 (tools/kmod/zram-lz4), lz4 only with vd_lz4=1.

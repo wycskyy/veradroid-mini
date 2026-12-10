@@ -108,8 +108,10 @@ fw_restore_running() {
 }
 
 kindle_home() {
-    # 框架停过（stop）：等它和书库程序重新起来，最多 3 分钟；只暂停的情况最多 1 分钟
+    # 框架停过（stop）：等它和书库程序重新起来，最多 3 分钟；只暂停的情况最多 1 分钟。
+    # stop 模式下 fw_cold_wait 已经一步步等过了（FW_HOME_MAX 很小）：书库程序已经在了，这里不再干等
     max=30; [ -n "$NOFW" ] && max=90
+    [ -n "${FW_HOME_MAX:-}" ] && max=$FW_HOME_MAX
     i=0
     if [ -f /etc/upstart/kppmainapp.conf ]; then
         until lipc-probe com.lab126.KPPMainApp 2>/dev/null | grep -qw go || [ $i -ge $max ]; do sleep 2; i=$((i + 1)); done
@@ -132,18 +134,119 @@ kindle_home() {
     fi
 }
 
-# Kindle 界面冷启动（stop 模式，最多等 3 分钟）时的等待画面：方块风格，已用时间每 5 秒走一次，方格按一分钟估；
-# 慢的时候告诉用户怎么办。kindle_home 之后停掉秒表（书库画出来会盖掉这个画面）。
+# Kindle 界面冷启动（stop 模式）时的等待画面：方块风格。进度不再按“一分钟”估时间（以前的秒表到 95% 就停住，
+# 老机型冷启动要几分钟，用户看着 85% / 95% 一动不动以为死机了：#143 K7、#116 K8），由 fw_cold_wait 按真实走到的那一步画。
 fw_wait_screen() {
+    FW_DRAW=
     type vp_begin >/dev/null 2>&1 && [ -n "$FBINK" ] || return 1
     VP_STATUS=
-    vp_begin "正在恢复 Kindle 界面" "BACK TO KINDLE" "Kindle 自己的界面要重新启动（大约一分钟）" \
-        "超过 3 分钟还没回来：长按电源键约 15 秒重启 Kindle（书和设置不会丢）" "" "$FBINK"
+    vp_begin "正在恢复 Kindle 界面" "BACK TO KINDLE" "Android 已经停了，Kindle 自己的界面在重新启动" \
+        "很久没回来：长按电源键约 15 秒重启 Kindle（书和设置不会丢）" "" "$FBINK"
     [ "$VP_MODE" = fb ] || return 1
     VP_HEAD="请稍候"; vp_show
-    vp_step kindle "等 Kindle 的书库程序起来" ""
-    vp_ticker_start 60 "Android 已经停了，正在等 Kindle 自己的界面" "比平常慢：再等一会儿；超过 3 分钟就长按电源键重启 Kindle"
+    vp_step kindle "第 1 步（共 4 步）：$(fw_cold_label 1)" ""
+    FW_DRAW=1
     return 0
+}
+# 冷启动的四步（都是 Kindle 自己做的，我们只看它走到哪了）：
+#   1 框架进程（cvm）起来  2 框架加载完（com.lab126.kaf 的 frameworkStarted = 1，powerd 也看这个）
+#   3 upstart 起书库程序（kppmainapp 任务）  4 书库程序能回答（lipc 上有 go）——之后它自己画主页。
+# 5.16 以前的固件没有书库程序：第 2 步做完书库（Java 里的 booklet）就自己出来了。
+fw_cold_label() {
+    case "$1" in
+        1) echo "启动 Kindle 框架" ;; 2) echo "Kindle 框架加载中" ;; 3) echo "启动书库程序" ;; *) echo "书库程序画主页" ;;
+    esac
+}
+# 冷启动的情况也写一份到 USB 存储里（$VD/logs/kindle-return.log）：stop.sh 的日志在 /tmp，用户卡住以后长按重启就没了（#116）
+fw_rlog() {
+    _rl="$VD/logs/kindle-return.log"
+    mkdir -p "$VD/logs" 2>/dev/null || return 0
+    [ -f "$_rl" ] && [ "$(wc -c < "$_rl")" -gt 65536 ] 2>/dev/null && { tail -c 32768 "$_rl" > "$_rl.tmp" 2>/dev/null && mv -f "$_rl.tmp" "$_rl" 2>/dev/null; }
+    echo "[$(date '+%m-%d %H:%M:%S') up=$(cut -d' ' -f1 /proc/uptime)] $*" >> "$_rl" 2>/dev/null
+    return 0
+}
+# 等 Kindle 界面冷启动完（stop 模式）。每 2 秒看一次它走到第几步，画面上的进度跟着真实的步骤走（每一步里按经验时长慢慢涨，
+# 永远到不了下一步的起点），已用时间一直在走；超过平常的时长就在画面上说明。
+# 卡住时自救（以前只会一直等，#116 K8 卡了 15 分钟只能长按重启）：
+#   - 框架任务根本没在跑（start 失败 / 被叫停）：90 秒后再 start 一次；
+#   - 框架进程在、FW_COLD_RESTART 秒（默认 300，256 MB 机型 420）还没加载完：restart framework 一次（Kindle 自己崩溃重启也是这么做的）；
+#   - 总共 FW_COLD_MAX 秒（默认 600，256 MB 机型 720）还没好：放弃，画面上请用户长按电源键重启，返回 1。
+# 书库程序 / 主页是 Kindle 自己起、自己画的：走到第 3 步（5.16 以前的固件第 2 步）以后就不再往屏幕上画东西，免得画到主页上。
+fw_cold_wait() {
+    fcw_t0=$(date +%s); fcw_ph=0; fcw_pt=$fcw_t0; fcw_rs=; fcw_st=; fcw_kst=; fcw_kpp=; fcw_drawn=1
+    [ -f /etc/upstart/kppmainapp.conf ] && fcw_kpp=1
+    # 256 MB 的机型（KT2 / PW2）冷启动本来就慢，自救和放弃都晚一些
+    if [ "$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)" -lt 350000 ] 2>/dev/null; then fcw_max=${FW_COLD_MAX:-720}; fcw_rsat=${FW_COLD_RESTART:-420}
+    else fcw_max=${FW_COLD_MAX:-600}; fcw_rsat=${FW_COLD_RESTART:-300}; fi
+    # 单核老机型上 Kindle 自己正在冷启动：方格和文字都至少隔 10 秒才画一次（已用时间照样在走，看得出没死机）
+    VP_CMIN=10; VP_MIN=10
+    fw_rlog "return to kindle: framework cold start begins (mem avail $(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null) MB, load $(cut -d' ' -f1-3 /proc/loadavg))"
+    while :; do
+        fcw_now=$(date +%s); fcw_e=$((fcw_now - fcw_t0))
+        fcw_p=1
+        pidof cvm >/dev/null 2>&1 && fcw_p=2
+        [ "$(lipc-get-prop com.lab126.kaf frameworkStarted 2>/dev/null)" = 1 ] && fcw_p=3
+        if [ -n "$fcw_kpp" ]; then
+            initctl status kppmainapp 2>/dev/null | grep -q "start/" && fcw_p=4
+            [ $fcw_p -ge 4 ] && lipc-probe com.lab126.KPPMainApp 2>/dev/null | grep -qw go && fcw_p=5
+        elif [ $fcw_p -ge 3 ]; then fcw_p=5; fi
+        if [ $fcw_p -gt $fcw_ph ]; then
+            fcw_ph=$fcw_p; fcw_pt=$fcw_now
+            t "fw: cold start reached step $fcw_p after ${fcw_e}s"
+            fw_rlog "step $fcw_p after ${fcw_e}s"
+        fi
+        if [ $fcw_ph -ge 5 ]; then FW_COLD_SECS=$fcw_e; fw_rlog "kindle library up after ${fcw_e}s"; return 0; fi
+        # 第 3 步：书库程序本该由 upstart 在 framework_ready 之后自己起。框架加载完 20 秒、framework_setup 也做完了还没起：自己起
+        # （同 host/k49：不能比登录服务早起，否则主页显示“欢迎使用 Kindle”的未注册界面，所以要等框架真的好了）
+        if [ -n "$fcw_kpp" ] && [ $fcw_ph -eq 3 ] && [ -z "$fcw_kst" ] && [ $((fcw_now - fcw_pt)) -ge 20 ] \
+           && grep -qx kppmainapp $FWD/stopped 2>/dev/null && ! initctl status framework_setup 2>/dev/null | grep -q "start/"; then
+            fcw_kst=1; t "fw: library app not started by upstart 20 s after the framework came up: starting it"
+            fw_rlog "library app not started by upstart: starting it"
+            ( start kppmainapp >/dev/null 2>&1 & )
+        fi
+        if [ $fcw_ph -le 1 ] && [ -z "$fcw_st" ] && [ $fcw_e -ge 90 ] && ! initctl status framework 2>/dev/null | grep -q "start/"; then
+            fcw_st=1; t "fw: framework job not running 90 s after start: starting it again"
+            fw_rlog "framework job not running after 90 s ($(initctl status framework 2>&1 | head -1)): start again"
+            rm -f /var/run/upstart/framework.restarts /var/local/upstart/framework.restarts 2>/dev/null
+            ( start framework >/dev/null 2>&1 & )
+        fi
+        if [ $fcw_ph -le 2 ] && [ -z "$fcw_rs" ] && [ $fcw_e -ge $fcw_rsat ]; then
+            fcw_rs=1; t "fw: framework still not up after ${fcw_e}s: restarting it once"
+            fw_rlog "framework not up after ${fcw_e}s (cvm $(pidof cvm 2>/dev/null), $(initctl status framework 2>&1 | head -1)): restart framework"
+            rm -f /var/run/upstart/framework.restarts /var/local/upstart/framework.restarts 2>/dev/null
+            ( restart framework >/dev/null 2>&1 || { stop framework >/dev/null 2>&1; start framework >/dev/null 2>&1; } ) </dev/null >/dev/null 2>&1 &
+        fi
+        if [ $fcw_e -ge $fcw_max ]; then
+            t "fw: kindle ui still not up after ${fcw_e}s (step $fcw_ph): giving up the wait"
+            fw_rlog "gave up after ${fcw_e}s at step $fcw_ph"
+            [ -n "$FW_DRAW" ] && vp_progress 99 "Kindle 界面还没有回来（第 $fcw_ph 步）" "请长按电源键约 15 秒重启 Kindle（书和设置不会丢）" force
+            FW_COLD_SECS=$fcw_e; return 1
+        fi
+        # 画面：书库程序开始起（第 3 步；老固件第 2 步之后就是主页）以后不再画
+        if [ -n "$FW_DRAW" ]; then
+            if [ $fcw_ph -ge 4 ] || { [ -z "$fcw_kpp" ] && [ $fcw_ph -ge 3 ]; }; then
+                FW_DRAW=
+            else
+                # 每一步的起点和经验时长（秒）：1 框架进程 0% / 15 s，2 框架加载 10% / 60 s，3 书库程序 75% / 20 s
+                case $fcw_ph in 1) fcw_b=0; fcw_n=10; fcw_x=15 ;; 2) fcw_b=10; fcw_n=75; fcw_x=60 ;; *) fcw_b=75; fcw_n=95; fcw_x=20 ;; esac
+                fcw_d=$((fcw_now - fcw_pt))
+                fcw_pc=$(( fcw_b + (fcw_n - fcw_b - 1) * fcw_d / (fcw_d + fcw_x) ))
+                fcw_step=$fcw_ph; [ $fcw_step -gt 3 ] && fcw_step=4
+                fcw_l2="已用 $(vp_mmss $fcw_e)"
+                if [ -n "$fcw_rs" ]; then fcw_l2="$fcw_l2 · Kindle 界面没有响应，已让它重新启动"
+                elif [ $fcw_e -ge 120 ]; then fcw_l2="$fcw_l2 · 比平常慢（内存小的机型要几分钟），请再等等"
+                else fcw_l2="$fcw_l2 · 一般一分钟左右"; fi
+                # 进了新的一步：整块步骤框重画一次（Kindle 的框架起来时会把屏幕刷白 / 画自己的开机画面，只补几行字会看不全）
+                if [ "${fcw_drawn:-0}" != $fcw_step ]; then
+                    fcw_drawn=$fcw_step
+                    vp_step kindle "第 $fcw_step 步（共 4 步）：$(fw_cold_label $fcw_step)" "$fcw_l2"
+                    VP_CELLS=-1
+                fi
+                vp_progress $fcw_pc "第 $fcw_step 步（共 4 步）：$(fw_cold_label $fcw_step)" "$fcw_l2"
+            fi
+        fi
+        sleep 2
+    done
 }
 framework_paused() { [ -f $FWD/paused ]; }
 
@@ -419,6 +522,7 @@ fw_wait_ready() {
 framework_start() {
     pm_pending_guard
     framework_paused || { t "kindle ui not paused"; return 0; }
+    FW_T0=$(date +%s)
     # 后台停服务还没做完：叫它别再往下做，等它收尾；最多 20 秒，过了就把那一段杀掉再往下（同 host/k49）
     if [ ! -f $FWD/stopdone ] && [ -f $FWD/stopper ]; then
         touch $FWD/abort
@@ -469,24 +573,33 @@ framework_start() {
         # 框架先起（别的任务有些要等它），再起其余的。放到后台避免 start framework post-start 无超时卡死
         ( grep -qx framework $FWD/stopped 2>/dev/null && start framework >/dev/null 2>&1
           for s in $fw_svc; do start $s >/dev/null 2>&1; done ) & fw_svp=$!
-        # 框架要重新启动（冷启动约一分钟）：先告诉用户在等什么，不然屏幕上是停之前存下的那一帧，点了没反应
-        fw_wait_screen || splash "正在恢复 Kindle 界面，大约需要一分钟…" 36
-        fw_wait_ready
-        i=0; while kill -0 $fw_svp 2>/dev/null && [ $i -lt 150 ]; do usleep 200000; i=$((i + 1)); done
-        kill -0 $fw_svp 2>/dev/null && t "fw: framework / services still starting after the wait: not waiting any longer"
-        if grep -qx kppmainapp $FWD/stopped 2>/dev/null && ! initctl status kppmainapp 2>/dev/null | grep -q "start/"; then
-            t "fw: library app not started by upstart after framework_ready: starting it"
-            start kppmainapp >/dev/null 2>&1
-        fi
-        fw_restore_running
-        fw_chroot_dedupe
+        # 框架要重新启动（冷启动约一分钟，老机型几分钟）：先告诉用户在等什么，不然屏幕上是停之前存下的那一帧，点了没反应
+        fw_wait_screen || splash "正在恢复 Kindle 界面，请稍候…" 36
+        # 一步步等 Kindle 自己起来（fw_cold_wait）。以前是先 fw_wait_ready（最多 3 分钟）、再等起服务的后台 30 秒、
+        # 再把跟着框架停掉的任务一个个起回去（每个最多 15 秒）、再去掉 chroot 叠的挂载（最多 10 秒），最后才叫书库回主页：
+        # 那几样都不影响主页，挪到主页出来之后做
+        fw_cold_wait || true
+        FW_HOME_MAX=5
     else
         # 审计 r108 #6：upstart 的 start 在任务 pre-start 卡住时不返回，“返回 Kindle”不能无限等：每个最多 15 秒
         for s in $fw_svc; do vd_timeout 15 start $s >/dev/null 2>&1; done
     fi
-    sleep 1
+    [ -n "$NOFW" ] || sleep 1
     kindle_home
+    FW_DRAW=; FW_HOME_MAX=
     type vp_ticker_stop >/dev/null 2>&1 && vp_ticker_stop
+    if [ -n "$NOFW" ]; then
+        # 主页已经叫出来了：这些是 Kindle 后台的事，不影响用户用书库
+        i=0; while kill -0 $fw_svp 2>/dev/null && [ $i -lt 50 ]; do usleep 200000; i=$((i + 1)); done
+        kill -0 $fw_svp 2>/dev/null && t "fw: framework / services still starting after the wait: not waiting any longer"
+        if grep -qx kppmainapp $FWD/stopped 2>/dev/null && ! initctl status kppmainapp 2>/dev/null | grep -q "start/"; then
+            t "fw: library app still not started: starting it"
+            vd_timeout 15 start kppmainapp >/dev/null 2>&1
+        fi
+        fw_restore_running
+        fw_chroot_dedupe
+        fw_rlog "kindle ui resumed ($(( $(date +%s) - ${FW_T0:-$(date +%s)} ))s since the return began)"
+    fi
     [ -f $FWD/core_pattern ] && cat $FWD/core_pattern > /proc/sys/kernel/core_pattern
     rm -rf $FWD
     # Android 运行期间 Kindle 的索引服务是停的：这期间传进 documents 的书，回来以后要让它整库重扫一次才会出现在书库里

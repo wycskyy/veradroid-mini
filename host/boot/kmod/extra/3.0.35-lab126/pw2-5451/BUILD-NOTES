@@ -1,0 +1,2 @@
+vdloop.ko + zram.ko (lz4) for the pw2-5451 3.0.35 set: the old30/src-pw2-5451 tree of build30.sh (device config).
+See ../BUILD-NOTES. Not loaded on an emulator (no emulator for these firmwares).

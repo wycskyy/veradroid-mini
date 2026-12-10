@@ -266,6 +266,14 @@ fi
 mkdir -p "$VD/state" 2>/dev/null || true
 printf '%s\n' "$MODEL" > "$VD/state/model" 2>/dev/null || true
 # --- 1b. Pre-check storage & RAM (KPW2 2GB/256MB guard, feedback #47) ---
+# 上一次首次安装在建系统盘时断掉（断电、被杀、dd 失败）会留下 1.2–1.8 GB 的 veradroid-mini-sys.img.tmp：以前要到第 5 步建镜像前才删，
+# 可空间检查在删之前——这份半成品自己就占掉一个镜像的空间，之后每次都报“存储不足”（2026-12-09 巡检：kpw3 剩 700 多 MB、前天还能装、
+# 昨天起就提示存储不够）。这时已经拿着安装锁，不会有别的安装器在写它：先删掉再量。
+if [ -f "$SYSTEM_IMG.tmp" ] && [ ! -L "$SYSTEM_IMG.tmp" ]; then
+    _pre_tmp_mb=$(( $(wc -c < "$SYSTEM_IMG.tmp" 2>/dev/null || echo 0) / 1048576 ))
+    rm -f "$SYSTEM_IMG.tmp" 2>/dev/null || true
+    echo "[install] removed a half-built system image from an interrupted install (${_pre_tmp_mb} MB)"
+fi
 _pre_ram_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
 _pre_free_mb=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}' || echo 0)
 echo "[install] MemTotal=${_pre_ram_kb}kB /mnt/base-us free=${_pre_free_mb}MB"
@@ -819,8 +827,14 @@ if [ -f "$VD/boot/mini-config.conf" ]; then
     cp "$VD/boot/mini-config.conf" "$SAVED_CONF"
 fi
 
-# Extract everything except the large rootfs tarball / SquashFS image (streamed separately into $SYS)
-$_nice tar -xzf "$BUNDLE" -C "$STAGE" --exclude='*veradroid-mini-rootfs.tar.gz' --exclude='*system.sqsh' \
+# Extract everything except the large rootfs tarball / SquashFS image (streamed separately into $SYS).
+# Kindle 的 busybox tar 不认 --exclude（不报错，直接忽略，GitHub #65）：145 MB 的 system.sqsh 会被一起解进 $STAGE，
+# 空间紧的机器静默 ENOSPC。改成列出顶层两级的条目、去掉这两个大文件，再按名字解（目录名会连带解出里面的东西）。
+_mdepth=2; tar -tzf "$BUNDLE" | grep -q '^\./veradroid-mini/' && _mdepth=3
+_members=$(tar -tzf "$BUNDLE" | cut -d/ -f1-$_mdepth | grep -v '/$' | grep -v -e 'veradroid-mini-rootfs\.tar\.gz$' -e 'system\.sqsh$' | sort -u)
+[ -n "$_members" ] || die "安装包为空或已损坏" "Bundle is empty or corrupt"
+# shellcheck disable=SC2086
+$_nice tar -xzf "$BUNDLE" -C "$STAGE" $_members \
     || die "解压宿主组件失败" "Failed to extract host files"
 
 SRC="$STAGE"

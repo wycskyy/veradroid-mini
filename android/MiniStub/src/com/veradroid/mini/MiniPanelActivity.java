@@ -16,6 +16,7 @@ import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -60,6 +61,8 @@ public class MiniPanelActivity extends Activity {
     private boolean wereadCoverOn = true;
     private boolean saverTransOn = false;
     private boolean nativePanelOn = false;
+    private boolean clockOverlayOn = false;
+    private long lastClockSetAt = 0L;
     private long lastAnimSetAt = 0L;
     private long lastPageKeysSwapSetAt = 0L;
     private long lastWereadCoverSetAt = 0L;
@@ -112,6 +115,19 @@ public class MiniPanelActivity extends Activity {
     private TextView btnWereadCover;
     private TextView btnSaverTrans;
     private TextView btnNativePanel;
+    private TextView btnClock;
+    // 面板占的矩形（屏幕像素）告诉宿主：显示桥按局部快刷画面板，底下的字会透进来、关掉后框会留影子（#144）。
+    // 宿主等这一块画完，用 FBInk 对它单独做一次 GC16 整块刷新。
+    private LinearLayout panelCard;
+    private String lastRect;
+    private boolean closeCleanSent = false;
+    private boolean fullRequested = false;
+    private final Runnable rectTask = new Runnable() {
+        @Override
+        public void run() {
+            sendPanelRect();
+        }
+    };
     private TextView btnPageKeysSwap;
     private TextView btnUploadDiag;
     private TextView btnCheckUpdate;
@@ -320,6 +336,45 @@ public class MiniPanelActivity extends Activity {
         setContentView(buildUi());
         refreshUi();
         requestFreshStatus();
+        if (StatusOverlayService.enabled()) StatusOverlayService.send(this, StatusOverlayService.ACTION_HIDE);
+        if (panelCard != null) {
+            panelCard.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override
+                public void onGlobalLayout() {
+                    // 展开 / 收起“更多设置”也会变大小：等布局稳定 350 ms 再报
+                    handler.removeCallbacks(rectTask);
+                    if (!closeCleanSent && !isFinishing()) handler.postDelayed(rectTask, 350L);
+                }
+            });
+        }
+    }
+
+    private String currentRect() {
+        if (panelCard == null || panelCard.getWidth() <= 0 || panelCard.getHeight() <= 0) return null;
+        int[] loc = new int[2];
+        panelCard.getLocationOnScreen(loc);
+        int m = dp(4);   // 边框和影子
+        int x = Math.max(0, loc[0] - m);
+        int y = Math.max(0, loc[1] - m);
+        return x + " " + y + " " + (panelCard.getWidth() + 2 * m) + " " + (panelCard.getHeight() + 2 * m);
+    }
+
+    private void sendPanelRect() {
+        if (closeCleanSent || isFinishing()) return;
+        String r = currentRect();
+        if (r == null || r.equals(lastRect)) return;
+        KfbBridge.sendCmd("panelclean " + (lastRect == null ? "open " : "layout ") + r);
+        lastRect = r;
+    }
+
+    private void sendCloseClean() {
+        if (closeCleanSent) return;
+        closeCleanSent = true;
+        handler.removeCallbacks(rectTask);
+        // 点了“全刷清残影”：整屏闪刷已经在做了，只让宿主恢复翻页动画等，不再单刷这一块
+        KfbBridge.sendCmd(!fullRequested && lastRect != null ? "panelclean close " + lastRect : "panelclean close");
+        boolean clockOn = SystemClock.uptimeMillis() - lastClockSetAt < 15000L ? clockOverlayOn : StatusOverlayService.enabled();
+        if (clockOn) StatusOverlayService.send(this, StatusOverlayService.ACTION_SHOW, true);
     }
 
     private static final long IDLE_CLOSE_MS = 45000L;
@@ -359,6 +414,13 @@ public class MiniPanelActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        // 被别的界面盖住 / 被系统收掉（不是自己关的）：也要告诉宿主面板没了
+        if (isFinishing()) sendCloseClean();
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(idleCloseTask);
@@ -375,6 +437,7 @@ public class MiniPanelActivity extends Activity {
 
     @Override
     public void finish() {
+        sendCloseClean();
         handler.removeCallbacks(idleCloseTask);
         handler.removeCallbacks(statusRefreshTask);
         handler.removeCallbacks(diagPollTask);
@@ -385,6 +448,7 @@ public class MiniPanelActivity extends Activity {
     }
 
     private void closePanel() {
+        sendCloseClean();
         handler.removeCallbacks(idleCloseTask);
         handler.removeCallbacks(statusRefreshTask);
         handler.removeCallbacks(diagPollTask);
@@ -469,6 +533,9 @@ public class MiniPanelActivity extends Activity {
                 nativePanelOn = "1".equals(s.get("NATIVE_PANEL")) || "1".equals(s.get("MINI_NATIVE_PANEL"));
             }
         }
+        if (now - lastClockSetAt > USER_EDIT_GUARD_MS) {
+            clockOverlayOn = "1".equals(s.get("CLOCK_OVERLAY"));
+        }
         if (now - lastWifiSetAt > USER_EDIT_GUARD_MS) {
             wifiOn = "1".equals(st.get("wifi"));
         }
@@ -529,6 +596,7 @@ public class MiniPanelActivity extends Activity {
         cardBg.setColor(Color.WHITE);
         cardBg.setStroke(dp(2), Color.BLACK);
         card.setBackground(cardBg);
+        panelCard = card;
         int pad = dp(10);
         card.setPadding(pad, pad, pad, pad);
 
@@ -560,6 +628,7 @@ public class MiniPanelActivity extends Activity {
         btnFull.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                fullRequested = true;
                 KfbBridge.sendCmd("clear");
                 closePanel();
             }
@@ -969,6 +1038,22 @@ public class MiniPanelActivity extends Activity {
         });
         moreContainer.addView(extraRow);
 
+        // More Row B2: 阅读时右上角显示时间和电量（#131）
+        LinearLayout clockRow = makeRow(dp(8));
+        btnClock = makeFlexButton("阅读时显示时间电量：关", clockRow, 0);
+        btnClock.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                clockOverlayOn = !clockOverlayOn;
+                lastClockSetAt = SystemClock.uptimeMillis();
+                KfbBridge.applySetting("CLOCK_OVERLAY", clockOverlayOn ? "1" : "0");
+                // 面板开着时浮层先藏着（关面板时会按设置显示 / 收掉）；关的时候马上收掉
+                if (!clockOverlayOn) StatusOverlayService.send(MiniPanelActivity.this, StatusOverlayService.ACTION_STOP);
+                refreshUi();
+            }
+        });
+        moreContainer.addView(clockRow);
+
         // More Row C: One-Click Diagnostic Log Upload + Online Update Check + Cache Clean
         LinearLayout diagRow = makeRow(dp(8));
         btnUploadDiag = makeFlexButton("上传日志", diagRow, 0);
@@ -1273,6 +1358,10 @@ public class MiniPanelActivity extends Activity {
         if (btnWereadCover != null) {
             btnWereadCover.setText(wereadCoverOn ? "封面屏保：开" : "封面屏保：关");
             styleButton(btnWereadCover, wereadCoverOn);
+        }
+        if (btnClock != null) {
+            btnClock.setText(clockOverlayOn ? "阅读时显示时间电量：开" : "阅读时显示时间电量：关");
+            styleButton(btnClock, clockOverlayOn);
         }
         if (btnSaverTrans != null) {
             btnSaverTrans.setText(saverTransOn ? "透明屏保：开" : "透明屏保：关");

@@ -61,6 +61,9 @@ mini_diag_upload() {
             break
         fi
     done
+    # 回到 Kindle 的过程：stop.sh 自己的日志（/tmp，重启就没了）和冷启动那几步（USB 存储里，长按重启后还在；#116）
+    [ -r /tmp/veradroid-mini-stop.log ] && tail -c 131072 /tmp/veradroid-mini-stop.log > "$_md_stage/stop-run.log" 2>/dev/null || true
+    [ -r "$VD/logs/kindle-return.log" ] && tail -c 32768 "$VD/logs/kindle-return.log" > "$_md_stage/kindle-return.log" 2>/dev/null || true
     [ -r /proc/last_kmsg ] && tail -c 262144 /proc/last_kmsg > "$_md_stage/last_kmsg.txt" 2>/dev/null || true
     if [ -d /sys/fs/pstore ]; then
         for _md_ps in /sys/fs/pstore/*; do
@@ -95,6 +98,16 @@ mini_diag_upload() {
             "$(cat "$SYS/version" 2>/dev/null || cat "$VD/version" 2>/dev/null || echo 0.1.0)"
         echo "=== df -h ==="
         df -h /mnt/base-us "$SYS" 2>&1 || true
+        # 系统盘被谁占了（反馈“每次升级后剩余空间变小”时要看）：顶层、data 下、应用和 dalvik-cache 各取最大的几项，单位 KB
+        echo "=== du \$SYS (KB) ==="
+        if [ -d "$SYS/data" ]; then
+            { du -sk "$SYS"/* "$SYS"/.[!.]* 2>/dev/null | sort -rn | head -12
+              echo "--- data"; du -sk "$SYS"/data/* "$SYS"/data/.[!.]* 2>/dev/null | sort -rn | head -12
+              echo "--- data/app + dalvik-cache"; du -sk "$SYS"/data/app/* "$SYS"/data/dalvik-cache/* 2>/dev/null | sort -rn | head -10
+              echo "--- data/data"; du -sk "$SYS"/data/data/* 2>/dev/null | sort -rn | head -8
+              echo "--- data/media/0"; du -sk "$SYS"/data/media/0/* "$SYS"/data/media/0/.[!.]* 2>/dev/null | sort -rn | head -8
+            } 2>&1 | head -60
+        fi
         echo "=== settings ==="
         [ -r "$X/settings" ] && cat "$X/settings" 2>/dev/null || true
     } > "$_md_stage/sysinfo.txt" 2>/dev/null || true

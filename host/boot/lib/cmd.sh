@@ -52,18 +52,63 @@ android_panel_open() {
     alive "$W/panel.am.pid" && return 0
     ( [ -d "$X/home" ] || { type kfb_home_chown >/dev/null 2>&1 && kfb_home_chown; }
       # 时限 60 秒：am 要先起一个 JVM，KV 模板上打开面板实测 25 秒，以前 10 秒到点就被杀、面板永远出不来（本来就在后台）
+      panel_noanim
       adb_sh_t 60 "am start -f 0x14000000 -n ${PANEL_COMPONENT:-com.veradroid.mini/.MiniPanelActivity}" >/dev/null 2>&1 & _ap=$!
       echo "$_ap" > "$W/panel.am.pid"
       ( type single_app_protect >/dev/null 2>&1 && single_app_protect; sleep 1; type single_app_protect >/dev/null 2>&1 && single_app_protect; sleep 2; type single_app_protect >/dev/null 2>&1 && single_app_protect ) </dev/null >/dev/null 2>&1 &
       type status_write >/dev/null 2>&1 && status_write
       wait "$_ap" 2>/dev/null
       rm -f "$W/panel.am.pid"
-      # In fast/DU mode (CLEAN=0), trigger a single clean FULL refresh 400ms after MiniPanelActivity opens
-      # so underlying book text ghosting doesn't bleed through panel labels.
-      if [ "${KFB_SMOOTH:-2}" = 4 ] || [ "${KFB_MODE:-0}" = 3 ]; then
-          usleep 400000 2>/dev/null || sleep 1
-          type epd_send >/dev/null 2>&1 && epd_send FULL >/dev/null 2>&1 || true
-      fi ) </dev/null >/dev/null 2>&1 3>&- &
+      # 以前极速档在这里整屏闪刷一次（面板底下的字透出来）：现在面板画好后自己报矩形（panelclean open），只刷面板那一块
+      ) </dev/null >/dev/null 2>&1 3>&- &
+}
+# 面板出现 / 消失是一次大面积变化：开着“翻页动画”时 i.MX 的显示桥把它当翻页，分条滑出来（#137 / #132 的 PW3 日志：
+# imx-swipe 1056x738+8+15 就是面板），按页数全刷也会把它数进去。面板起来之前先关动画、这一下不算翻页，
+# 面板关掉、底下重画完以后（panel_clean close）再按设置恢复。
+panel_noanim() {
+    type epd_send >/dev/null 2>&1 || return 0
+    epd_send "NOFLIP 2500" >/dev/null 2>&1
+    [ "${KFB_ANIM_MODE:-0}" != 0 ] || return 0
+    epd_send "ANIM 0 ${KFB_ANIM_DIR:-2} ${KFB_ANIM_STEPS:-12} ${KFB_ANIM_MIN:-45}" >/dev/null 2>&1 && : > "$W/panel.noanim"
+    return 0
+}
+panel_anim_restore() {
+    [ -f "$W/panel.noanim" ] || return 0
+    rm -f "$W/panel.noanim"
+    type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null
+    epd_send "ANIM ${KFB_ANIM_MODE:-0} ${KFB_ANIM_DIR:-2} ${KFB_ANIM_STEPS:-12} ${KFB_ANIM_MIN:-45}" >/dev/null 2>&1
+    return 0
+}
+# panelclean open|layout|close [x y w h]（MiniPanelActivity 报的屏幕像素）：显示桥按局部快刷画面板，底下的书字会从面板里透出来、
+# 关掉以后面板的框留着影子，全刷也只能在关掉面板以后做（#144 KPW3 0.4.58 的照片）。等显示桥把这一块画完（开 / 变大小 0.5 秒，
+# 关 0.8 秒），用 FBInk 对这块做一次 GC16 整块刷新：只闪面板这一块，一次。关的时候顺带恢复翻页动画。
+# 屏幕转过（KFB_ROTATE 不是 0）时 Android 的坐标和帧缓冲对不上：整屏刷。屏保 / 冻结 / 面板又开了（close 之后马上 open）时不刷。
+panel_clean() {
+    pc_ph=$1; shift
+    case "$pc_ph" in open|layout|close) ;; *) return 0 ;; esac
+    pc_r=; [ $# -ge 4 ] && numeric "$1" && numeric "$2" && numeric "$3" && numeric "$4" && pc_r="$1 $2 $3 $4"
+    if [ "$pc_ph" = close ]; then : > "$W/panel.closed"; else rm -f "$W/panel.closed"; fi
+    (
+        if [ "$pc_ph" = close ]; then usleep 800000 2>/dev/null || sleep 1; else usleep 500000 2>/dev/null || sleep 1; fi
+        # 返回 Kindle / 退出时（面板里点的）显示桥已经停了、屏幕上是我们的进度画面：不刷
+        if [ -n "$pc_r" ] && [ -x "$FBINK" ] && [ ! -f "$X/ctl/sleep" ] && [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ] \
+           && [ ! -e "$W/exiting" ] && alive "$W/epd.pid" \
+           && { [ "$pc_ph" != close ] || [ -f "$W/panel.closed" ]; }; then
+            set -- $pc_r
+            # FBInk 要求矩形整个在屏幕里（否则 ioctl 失败）：按可见区裁一下
+            eval "$("$FBINK" -e 2>/dev/null | tr ';' '\n' | grep -E '^(viewWidth|viewHeight)=[0-9]+$')"
+            if [ -n "${viewWidth:-}" ] && [ -n "${viewHeight:-}" ]; then
+                [ "$1" -lt "$viewWidth" ] && [ "$2" -lt "$viewHeight" ] || exit 0
+                [ $(( $1 + $3 )) -gt "$viewWidth" ] && set -- "$1" "$2" $(( viewWidth - $1 )) "$4"
+                [ $(( $2 + $4 )) -gt "$viewHeight" ] && set -- "$1" "$2" "$3" $(( viewHeight - $2 ))
+            fi
+            if [ "${KFB_ROTATE:-0}" != 0 ]; then "$FBINK" -q -s -W GC16 -f >/dev/null 2>&1
+            else "$FBINK" -q -s "top=$2,left=$1,width=$3,height=$4" -W GC16 -f >/dev/null 2>&1; fi
+            t "panel: GC16 clean of ${3}x${4}+${1}+${2} ($pc_ph)" >> "$LOG" 2>/dev/null
+        fi
+        [ "$pc_ph" = close ] && [ -f "$W/panel.closed" ] && panel_anim_restore
+    ) </dev/null >/dev/null 2>&1 3>&- &
+    return 0
 }
 [ -f "$VD/boot/lib/nativepanel.sh" ] && . "$VD/boot/lib/nativepanel.sh"
 # 桌面看完的 $X/ctl/<名字>（目录属 root，桌面自己删不掉）。命令 FIFO 是 666、Android 里任何应用都能写：
@@ -567,6 +612,7 @@ cmd_listen() {
         diag-upload) ( diag_upload ) 3>&- & ;;        # 保存诊断并把归档上传到服务器 data/diagnostics
         feedback)    ( diag_upload note ) 3>&- & ;;   # 同上，另把用户在“问题反馈”里写的话（ctl/feedback.txt）放进归档
         clear)   epd_send FULL ;;
+        panelclean) panel_clean $a ;;     # 面板（MiniPanelActivity）开 / 关 / 变大小后的那一块：GC16 刷一次（#144）
         screenshot)
             mkdir -p $SYS/data/media/0/Screenshots && chmod 777 $SYS/data/media/0/Screenshots 2>/dev/null
             ( : > $X/ctl/.act.screenshot.$$ && mv -f $X/ctl/.act.screenshot.$$ $X/ctl/act.screenshot

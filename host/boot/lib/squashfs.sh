@@ -58,6 +58,18 @@ sqsh_loop_mount() {
             return 0
         fi
     fi
+    # vdloop（common.sh，$VD/state/loop-kmod=1）：system.sqsh（Android 读得最多的 /system）也不再在页缓存里多存几份。
+    # 在系统盘里（$SYS/system.sqsh，安装器的布局）：模式 1，bio 转给系统盘所在的设备（loopd0 再直通分区），ext4 里那份压缩数据的缓存也省了；
+    # 在 vfat 上（$VD/system.sqsh）：模式 2。只读；更新时 sqsh_apply_pending 照样能摘掉它（sqsh_find_loop 也认 loopdN），
+    # 停止时 img_release_nested 按 backing_file 摘（和嵌套的普通 loop 一样）
+    if type vdloop_on >/dev/null 2>&1 && vdloop_on && _slm_dev=$(vdloop_attach "$_slm_img"); then
+        if mount -t squashfs -o ro "$_slm_dev" "$_slm_dst" 2>/dev/null; then
+            printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true
+            t "[sqsh] through vdloop mode $(cat /sys/block/${_slm_dev##*/}/loop/vd_mode 2>/dev/null) (${_slm_dev##*/})"
+            return 0
+        fi
+        losetup -d "$_slm_dev" 2>/dev/null || true
+    fi
     if mount -t squashfs -o ro,loop "$_slm_img" "$_slm_dst" 2>/dev/null; then
         _slm_dev=$(sqsh_find_loop "$_slm_img" 2>/dev/null || true)
         [ -n "$_slm_dev" ] && printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true

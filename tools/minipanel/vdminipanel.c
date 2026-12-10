@@ -1729,23 +1729,28 @@ static bool try_cover_url_variants(const char *url, const char *root, const char
     return false;
 }
 
-static bool try_url_at(const uint8_t *buf, size_t j, size_t limit,
-                       const char *root, const char *fallback_root,
-                       char *out_path, size_t out_sz) {
-    if (j + 16 >= limit || buf[j] != 'h') return false;
-    if (memcmp(buf + j, "https://", 8) != 0 && memcmp(buf + j, "http://", 7) != 0) return false;
+/* Pull the URL that starts at buf[j] (http:// or https://) into url[]; returns its length, 0 when there is none. */
+static size_t extract_url_at(const uint8_t *buf, size_t j, size_t limit, char *url, size_t url_sz) {
+    if (j + 16 >= limit || buf[j] != 'h') return 0;
+    if (memcmp(buf + j, "https://", 8) != 0 && memcmp(buf + j, "http://", 7) != 0) return 0;
     size_t uend = j;
     while (uend < limit && is_url_char(buf[uend])) uend++;
     size_t ulen = uend - j;
-    if (ulen < 20) return false;
-    if (ulen >= 480) ulen = 479;
-    char url[512];
+    if (ulen < 20) return 0;
+    if (ulen >= url_sz) ulen = url_sz - 1;
     memcpy(url, buf + j, ulen);
     url[ulen] = '\0';
-    if (strstr(url, "cover") == NULL && strstr(url, "weread") == NULL &&
-        strstr(url, "myqcloud") == NULL && strstr(url, "qqreader") == NULL) {
-        return false;
-    }
+    return ulen;
+}
+
+/* A book cover, not an avatar / banner / other picture the same rows may carry
+ * (avatars: wx.qlogo.cn, res.weread.qq.com/wravatar). Covers: .../cover/..., wrepub (uploaded books). */
+static bool is_cover_url(const char *url) {
+    return strstr(url, "cover") != NULL || strstr(url, "wrepub") != NULL;
+}
+
+static bool try_url_str(const char *url, size_t ulen, const char *root, const char *fallback_root,
+                        char *out_path, size_t out_sz) {
     /*
      * SQLite TEXT columns are NOT NUL-terminated: `cover` is immediately followed by `intro`
      * or the next B-tree cell's length varint (which may be printable ASCII!).
@@ -1769,70 +1774,168 @@ static bool try_url_at(const uint8_t *buf, size_t j, size_t limit,
     return try_cover_url_variants(url, root, fallback_root, out_path, out_sz);
 }
 
-/* Scan a WeRead DB/MMKV/pref file for cover URLs adjacent to book_id and match Glide cache */
-static bool find_cover_for_bookid_in_file(const char *path, const char *book_id,
-                                          const char *root, const char *fallback_root,
-                                          char *out_path, size_t out_sz) {
+/*
+ * #117 (Kindle 2024 basic: "the cover screensaver is not the book I am reading"). The old matcher took the
+ * first cached picture whose URL contained "cover" / "weread" / "myqcloud" / "qqreader" within 1 KB after
+ * ANY occurrence of the bookId bytes, and 256 bytes before it:
+ *   - a short numeric id (465030) also matches inside longer numbers, URLs and other ids;
+ *   - when this book's own cover was not in the Glide cache, the forward scan ran on into the NEXT row and
+ *     took that book's cover (the backward scan took the previous row's);
+ *   - avatars and other WeRead pictures counted as covers.
+ * Field logs show the same picture for two different books on two devices (3b7b3cf2... for 40055543 and
+ * CB_FpgDR2...), and two pictures alternating for one book.
+ * Now a match has a score and the best one wins:
+ *   3  the cover URL itself contains the bookId (cdn.weread.qq.com/.../YueWen_465030/s_YueWen_465030.jpg,
+ *      wrepub/CB_xxx): certain;
+ *   2  the FIRST URL after a clean occurrence of the bookId (see bookid_occurrence) is a cover and is cached
+ *      (the Book row is bookId, author, title, cover: the first URL after the id is this row's cover). Only
+ *      that first URL: if it is not a cached cover, nothing from this occurrence (never the next row's).
+ * The backward scan is kept only for non-SQLite files (MMKV / XML prefs), where rows have no such order.
+ * No match = no WeRead cover (the caller shows the normal screensaver): better than another book's cover.
+ */
+static int g_cover_score = 0;
+
+/* Where a numeric bookId occurrence sits: 0 = inside a longer number (a digit follows: never this book),
+ * 1 = a digit right before it (a longer number, or just the low byte of the row's binary INTEGER id column:
+ * only a URL that itself carries the id counts), 2 = clean. The bytes around a TEXT column in a SQLite record
+ * are other columns, so letters next to it mean nothing (author "Dee..." right after a CB_ id).
+ * CB_xxx ids (28 characters) do not occur by accident: always 2. */
+static int bookid_occurrence(const uint8_t *buf, size_t i, size_t blen, size_t avail, bool numeric_id) {
+    if (!numeric_id) return 2;
+    if (i + blen < avail && buf[i + blen] >= '0' && buf[i + blen] <= '9') return 0;
+    if (i > 0 && buf[i - 1] >= '0' && buf[i - 1] <= '9') return 1;
+    return 2;
+}
+/* The id inside a URL (.../YueWen_465030/s_YueWen_465030.jpg): not a row's bookId column. Taking the "first URL
+ * after it" from there would skip this row's own (uncached) cover and land on the next row's. */
+static bool inside_url(const uint8_t *buf, size_t i) {
+    size_t lo = i > 512 ? i - 512 : 0;
+    for (size_t k = i; k > lo; k--) {
+        if (!is_url_char(buf[k - 1])) return false;
+        if (buf[k - 1] == 'h' && k - 1 + 7 <= i && (memcmp(buf + k - 1, "http://", 7) == 0 || memcmp(buf + k - 1, "https:/", 7) == 0)) return true;
+    }
+    return false;
+}
+/* The cover URL carries this bookId as a whole token (.../YueWen_465030/s_YueWen_465030.jpg, wrepub/CB_xxx...):
+ * not 3465030, not 4650301. */
+static bool url_has_bookid(const char *url, const char *book_id, bool numeric_id) {
+    size_t blen = strlen(book_id);
+    for (const char *p = strstr(url, book_id); p; p = strstr(p + 1, book_id)) {
+        unsigned char b = p > url ? (unsigned char)p[-1] : '/';
+        unsigned char a = (unsigned char)p[blen];
+        if (numeric_id) {
+            if ((b >= '0' && b <= '9') || (a >= '0' && a <= '9')) continue;
+        } else {
+            if (is_bookid_char(b) && b != '_' && b != '-') continue;
+            if (is_bookid_char(a) && a != '_' && a != '-') continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Scan one WeRead DB / WAL / MMKV / prefs file. Returns the best score found (0, 2, 3); out_path gets that cover. */
+static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
+                                         const char *root, const char *fallback_root,
+                                         char *out_path, size_t out_sz) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) return 0;
 
     size_t blen = strlen(book_id);
+    bool numeric_id = true;
+    for (size_t k = 0; k < blen; k++) if (book_id[k] < '0' || book_id[k] > '9') { numeric_id = false; break; }
     uint8_t *buf = (uint8_t *)malloc(65536 + 1536);
     if (!buf) {
         close(fd);
-        return false;
+        return 0;
     }
 
+    int best = 0;
     size_t carry = 0;
     size_t total = 0;
-    bool matched = false;
+    bool first_chunk = true;
+    bool sqlite_like = false;
     const size_t max_scan = 32 * 1024 * 1024;
 
-    while (!matched && total < max_scan) {
+    while (best < 3 && total < max_scan) {
         ssize_t n = read(fd, buf + carry, 65536);
         if (n <= 0) break;
         size_t avail = carry + (size_t)n;
         total += (size_t)n;
+        if (first_chunk) {
+            first_chunk = false;
+            /* SQLite DB ("SQLite format 3") or WAL (magic 0x377f0682 / 0x377f0683) */
+            if ((avail >= 16 && memcmp(buf, "SQLite format 3", 15) == 0) ||
+                (avail >= 4 && buf[0] == 0x37 && buf[1] == 0x7f && buf[2] == 0x06 && (buf[3] == 0x82 || buf[3] == 0x83))) {
+                sqlite_like = true;
+            }
+        }
 
-        for (size_t i = 0; i + blen <= avail; i++) {
+        /* occurrences that end in the last 1536 bytes are handled in the next chunk (carried over) */
+        size_t scan_end = (n == 65536 && avail > 1536) ? avail - 1536 : avail;
+        for (size_t i = 0; i + blen <= scan_end && best < 3; i++) {
             if (buf[i] != (uint8_t)book_id[0] || memcmp(buf + i, book_id, blen) != 0) continue;
-            /*
-             * In WeRead's SQLite Book table, columns are (id, bookId, author, title, cover, ...),
-             * so `cover` ALWAYS follows `bookId`. Scan FORWARD first so we never grab the
-             * preceding row's cover URL on the same B-tree page!
-             */
+            int occ = bookid_occurrence(buf, i, blen, avail, numeric_id);
+            if (occ == 0 || inside_url(buf, i)) continue;
+            char url[512];
+            char hit[512];
             size_t fwd_hi = (i + blen + 1024 < avail) ? (i + blen + 1024) : avail;
             for (size_t j = i + blen; j + 16 < fwd_hi; j++) {
-                if (try_url_at(buf, j, fwd_hi, root, fallback_root, out_path, out_sz)) {
-                    matched = true;
-                    break;
+                size_t ul = extract_url_at(buf, j, fwd_hi, url, sizeof(url));
+                if (ul == 0) continue;
+                /* the first URL after the id belongs to this row: try it, then stop either way */
+                if (is_cover_url(url)) {
+                    int sc = url_has_bookid(url, book_id, numeric_id) ? 3 : (occ == 2 ? 2 : 0);
+                    if (sc > best && try_url_str(url, ul, root, fallback_root, hit, sizeof(hit))) {
+                        best = sc;
+                        snprintf(out_path, out_sz, "%s", hit);
+                    }
                 }
+                break;
             }
-            if (matched) break;
-            /* Secondary: backward scan (closest to book_id first) for JSON/MMKV layouts */
+            if (best >= 3 || sqlite_like) continue;
+            /* MMKV / JSON / XML: the URL may come before the id; closest first */
             size_t bwd_lo = (i > 256) ? (i - 256) : 0;
             for (size_t j = i; j > bwd_lo; j--) {
-                if (try_url_at(buf, j - 1, i, root, fallback_root, out_path, out_sz)) {
-                    matched = true;
-                    break;
+                size_t ul = extract_url_at(buf, j - 1, i, url, sizeof(url));
+                if (ul == 0) continue;
+                if (is_cover_url(url)) {
+                    int sc = url_has_bookid(url, book_id, numeric_id) ? 3 : (occ == 2 ? 2 : 0);
+                    if (sc > best && try_url_str(url, ul, root, fallback_root, hit, sizeof(hit))) {
+                        best = sc;
+                        snprintf(out_path, out_sz, "%s", hit);
+                    }
                 }
+                break;
             }
-            if (matched) break;
         }
 
         carry = (avail > 1536) ? 1536 : avail;
+        if (n < 65536) break;
         memmove(buf, buf + avail - carry, carry);
     }
 
     free(buf);
     close(fd);
-    return matched;
+    return best;
+}
+
+/* Keep the better of two matches: a certain one (3) anywhere beats a row match (2); among row matches the
+ * first file in search order wins (the per-account WRReader DB before the flat dirs). */
+static bool cover_consider(int sc, const char *cand, char *out_path, size_t out_sz) {
+    if (sc > g_cover_score) {
+        g_cover_score = sc;
+        snprintf(out_path, out_sz, "%s", cand);
+    }
+    return g_cover_score >= 3;
 }
 
 static bool find_cover_for_bookid(const char *book_id, const char *root, const char *fallback_root,
                                   char *out_path, size_t out_sz) {
     if (!book_id || !book_id[0]) return false;
     const char *roots[2] = { root, (fallback_root && root && strcmp(fallback_root, root) != 0) ? fallback_root : NULL };
+    g_cover_score = 0;
+    char cand[512];
 
     /* Primary: per-account WRReader DB (+ WRReader-wal) in databases/<userVid>/ */
     static const char *const db_roots[] = {
@@ -1852,7 +1955,8 @@ static bool find_cover_for_bookid(const char *book_id, const char *root, const c
             struct dirent *de;
             while ((de = readdir(dir)) != NULL) {
                 if (de->d_name[0] == '.') continue;
-                static const char *const wr_names[] = { "WRReader", "WRReader-wal" };
+                /* the WAL first: it holds the newest copy of a row that changed since the last checkpoint */
+                static const char *const wr_names[] = { "WRReader-wal", "WRReader" };
                 for (size_t wi = 0; wi < 2; wi++) {
                     char fpath[512];
                     int flen = snprintf(fpath, sizeof(fpath), "%s/%s/%s",
@@ -1861,7 +1965,8 @@ static bool find_cover_for_bookid(const char *book_id, const char *root, const c
                     struct stat st;
                     if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode)) continue;
                     if (st.st_size < 32 || st.st_size > 64 * 1024 * 1024) continue;
-                    if (find_cover_for_bookid_in_file(fpath, book_id, root, fallback_root, out_path, out_sz)) {
+                    int sc = find_cover_for_bookid_in_file(fpath, book_id, root, fallback_root, cand, sizeof(cand));
+                    if (cover_consider(sc, cand, out_path, out_sz)) {
                         closedir(dir);
                         return true;
                     }
@@ -1902,7 +2007,8 @@ static bool find_cover_for_bookid(const char *book_id, const char *root, const c
                 struct stat st;
                 if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode)) continue;
                 if (st.st_size < 32 || st.st_size > 16 * 1024 * 1024) continue;
-                if (find_cover_for_bookid_in_file(fpath, book_id, root, fallback_root, out_path, out_sz)) {
+                int sc = find_cover_for_bookid_in_file(fpath, book_id, root, fallback_root, cand, sizeof(cand));
+                if (cover_consider(sc, cand, out_path, out_sz)) {
                     closedir(dir);
                     return true;
                 }
@@ -1910,7 +2016,7 @@ static bool find_cover_for_bookid(const char *book_id, const char *root, const c
             closedir(dir);
         }
     }
-    return false;
+    return g_cover_score > 0;
 }
 
 static int cmd_cover(int argc, char **argv) {
@@ -1972,7 +2078,7 @@ static int cmd_cover(int argc, char **argv) {
     }
 
     if (!draw_fb) {
-        printf("%s (tier=%s bookid=%s)\n", chosen, tier, cur_book_id[0] ? cur_book_id : "none");
+        printf("%s (tier=%s bookid=%s match=%d)\n", chosen, tier, cur_book_id[0] ? cur_book_id : "none", g_cover_score);
         return 0;
     }
 
@@ -2032,7 +2138,7 @@ static int cmd_cover(int argc, char **argv) {
         fprintf(stderr, "fbink_print_image failed rc=%d (%s)\n", rc, chosen);
         return 1;
     }
-    printf("%s (tier=%s bookid=%s)\n", chosen, tier, cur_book_id[0] ? cur_book_id : "none");
+    printf("%s (tier=%s bookid=%s match=%d)\n", chosen, tier, cur_book_id[0] ? cur_book_id : "none", g_cover_score);
     return 0;
 }
 

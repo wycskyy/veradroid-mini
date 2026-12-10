@@ -45,7 +45,88 @@ esac
 # （KPW3 / KO3 / KPW2，巡检 #9）：写屏障让每次 fsync 都强制刷盘。代价：长按电源键强制重启时有小概率写坏数据。新机型（4.9+）保持写屏障。
 case "$(uname -r)" in 3.*|4.1.*) LOOPOPT_TURBO="$LOOPOPT_TURBO,barrier=0" ;; esac
 _lm_log() { type t >/dev/null 2>&1 && t "storage: mounted $1 ($2)" || true; }
+_vd_log() { type t >/dev/null 2>&1 && t "vdloop: $*" >&2 || true; }   # stderr: vdloop_attach 的 stdout 是设备名
+# 系统盘走 vdloop 模块（tools/kmod/vdloop/README.md）。3.0 / 3.10 / 4.1 内核的 loop 没有直读写：缓冲方式的 loop 让系统盘的每一页在
+# 页缓存里存三份（ext4、vfat 上的镜像文件、loop0 下的 eMMC 分区）。vdloop 挂载时向 vfat 要来镜像的块位置，Android 的读写直接发到
+# 这些扇区：模式 1 发给 loop0（少镜像文件那一份），模式 2 核对过数据后直接发给 eMMC 分区（三份只剩 ext4 自己那一份，也不再经过
+# loop0 的工作线程）。挂着时镜像对别人只读、删不掉、截不短（块位置不会变）；卸下时把 vfat 和分区上镜像那段的旧缓存都丢掉。
+# 开关在系统盘外面（要在挂载之前知道）：$VD/state/loop-kmod 写 0 关掉（环境变量 LOOP_KMOD 优先），默认开（0.4.58 起）。
+# 4.4 以后的内核用自带的 LOOP_SET_DIRECT_IO（memory.sh loopdio_on），不走这里。
+# 挂了 vdloop 却连续两次没开到 boot completed（afterboot 清 loop-kmod.pending）：自动关掉开关，退回普通 loop。
+vdloop_ko() {
+    _vk_r=$(uname -r); _vk_v=$(uname -v)
+    # extra/<uname -r>/<套件>/vdloop.ko：套件目录里的 uname-v 有这台内核的 `uname -v`（整行相同）才用（kmod.sh 同样的规则；
+    # 这时 kmod.sh 还没 source）
+    for _vk_d in $VD/boot/kmod/extra/$_vk_r/*/; do
+        [ -f "${_vk_d}vdloop.ko" ] || continue
+        _vk_s=$VD/boot/kmod/$_vk_r/$(basename "$_vk_d")/uname-v
+        [ -f "$_vk_s" ] && grep -qxF -- "$_vk_v" "$_vk_s" 2>/dev/null && { echo "${_vk_d}vdloop.ko"; return 0; }
+    done
+    # 3.0.35 的通用套件（PW3 配置，离线包 $VD/kmod/3.0.35-lab126/ 下没有 uname-v）：只靠 vermagic，insmod 自己核对
+    [ -f "$VD/boot/kmod/extra/$_vk_r/vdloop.ko" ] && { echo "$VD/boot/kmod/extra/$_vk_r/vdloop.ko"; return 0; }
+    return 1
+}
+# 开关打开、内核是 3.0 / 3.10 / 4.1、模块在（或能加载）
+vdloop_on() {
+    # 默认开（3.0 / 4.1 从 0.4.58，3.10 / KT3 从 0.4.59：06ddb86 修好了 3.10 开机时的写回挂起）：state/loop-kmod 没写过就当 1；
+    # 写 0（或 LOOP_KMOD=0）关掉
+    _vm_def=1
+    _vm_on=${LOOP_KMOD:-$(cat "$VD/state/loop-kmod" 2>/dev/null)}
+    [ "${_vm_on:-$_vm_def}" = 1 ] || return 1
+    case "$(uname -r)" in 3.0.*|3.10.*|4.1.*) ;; *) return 1 ;; esac
+    grep -q '^vdloop ' /proc/modules && return 0
+    _vm_k=$(vdloop_ko) || { _vd_log "no module for $(uname -r) $(uname -v)"; return 1; }
+    insmod "$_vm_k" 2>/dev/null || { _vd_log "insmod ${_vm_k#$VD/} failed"; return 1; }
+}
+# vdloop_attach 文件：挂到一个空闲的 loopdN，成功时输出设备节点。文件在 /mnt/base-us 的 vfat 上（不在系统盘里）时
+# 试模式 2：/mnt/base-us 所在 loop 的后端分区和偏移（模块自己核对数据，对不上就留在模式 1）
+vdloop_attach() {
+    _va_s=
+    for _va_x in /sys/block/loopd[0-9]*; do [ "$(cat $_va_x/loop/vd_mode 2>/dev/null)" = 0 ] && { _va_s=$_va_x; break; }; done
+    [ -n "$_va_s" ] || { _vd_log "no free device for $1"; return 1; }
+    _va_d=/dev/${_va_s##*/}
+    [ -b "$_va_d" ] || { _va_mm=$(cat $_va_s/dev); mknod "$_va_d" b ${_va_mm%%:*} ${_va_mm##*:} 2>/dev/null; }
+    [ -b "$_va_d" ] || return 1
+    _va_lo=
+    case "$1" in "$SYS"/*) ;; /mnt/base-us/*)
+        if [ "${LOOP_KMOD_DIRECT:-1}" = 1 ]; then
+            _va_b=$(awk '$2 == "/mnt/base-us" {print $1}' /proc/mounts | tail -1)
+            case "$_va_b" in /dev/loop/[0-9]*) _va_b=loop${_va_b##*/} ;; /dev/loop[0-9]*) _va_b=${_va_b##*/} ;; *) _va_b= ;; esac
+            if [ -n "$_va_b" ]; then
+                _va_bk=$(cat /sys/block/$_va_b/loop/backing_file 2>/dev/null); _va_of=$(cat /sys/block/$_va_b/loop/offset 2>/dev/null)
+                [ -b "$_va_bk" ] && [ -n "$_va_of" ] && _va_lo="$_va_bk $_va_of"
+            fi
+        fi ;;
+    esac
+    echo "$1${_va_lo:+ $_va_lo}" > $_va_s/loop/vd_attach 2>/dev/null || { _vd_log "attach $1 failed: $(dmesg | grep vdloop | tail -1)"; return 1; }
+    echo "$_va_d"
+}
+vdloop_mount() { # img dir
+    [ "$1" = "$SYSTEM_IMG" ] || return 1
+    _vm_p=$(tr -cd '0-9' < "$VD/state/loop-kmod.pending" 2>/dev/null); _vm_p=${_vm_p:-0}
+    # 默认开以后 state/loop-kmod 常常不存在：只要没被关掉（不是 0）就算开着，连续两次开不到 boot completed 照样自动关
+    if [ "$_vm_p" -ge 2 ] 2>/dev/null && [ "$(cat "$VD/state/loop-kmod" 2>/dev/null || echo 1)" != 0 ]; then
+        echo 0 > "$VD/state/loop-kmod" 2>/dev/null; rm -f "$VD/state/loop-kmod.pending"
+        _vd_log "$_vm_p starts in a row did not finish booting, switched off (state/loop-kmod=0)"; return 1
+    fi
+    vdloop_on || return 1
+    _vm_d=$(vdloop_attach "$1") || return 1
+    _vm_s=/sys/block/${_vm_d##*/}
+    for _vm_fs in ext4 ext3; do
+        for _vm_o in "$LOOPOPT_TURBO" "$LOOPOPT" "$LOOPOPT_BASE"; do
+            if mount -t $_vm_fs -o "$_vm_o" "$_vm_d" "$2" 2>/dev/null; then
+                [ "$ST_START" = 1 ] && echo $((_vm_p + 1)) > "$VD/state/loop-kmod.pending" 2>/dev/null
+                _lm_log "$2" "vdloop mode $(cat $_vm_s/loop/vd_mode) ${_vm_d##*/}, $(cut -d' ' -f1 $_vm_s/loop/vd_extents) extents: $_vm_fs $_vm_o"
+                return 0
+            fi
+        done
+    done
+    losetup -d "$_vm_d" 2>/dev/null
+    _vd_log "mount of $1 failed, back to the normal loop"
+    return 1
+}
 loop_mount() { # img dir
+    vdloop_mount "$1" "$2" && return 0
     if mount -o "loop,$LOOPOPT_TURBO" "$1" "$2" 2>/dev/null; then
         _lm_log "$2" "turbo: $LOOPOPT_TURBO"; return 0
     elif mount -o "loop,$LOOPOPT" "$1" "$2" 2>/dev/null; then
@@ -318,7 +399,12 @@ fbink_probe() {
         "$FBINK" -e >/dev/null 2>&1 && return 0
         FBINK=
     fi
-    for f in "$VD/bin/fbink" /mnt/us/koreader/fbink /mnt/us/libkh/bin/fbink; do
+    # MTK 屏（fb0 叫 hwtcon*：PW5 以后）先试 fbink-mtk：底包里的 fbink 不认识 2026 年的 KT7 / PW7，把它们当 i.MX，
+    # 发的刷新被驱动拒收（dmesg err cmd:0x4048462e）却返回成功，屏保、开机画面都刷不上屏。fbink-mtk 是补了这些设备号的同一版
+    # FBInk，随在线更新的 bin/ 下发；老机型（i.MX）不用它，照旧用底包里的。
+    fp_mtk=
+    case "$(cat /sys/class/graphics/fb0/name 2>/dev/null)" in hwtcon*) fp_mtk="$VD/bin/fbink-mtk" ;; esac
+    for f in $fp_mtk "$VD/bin/fbink" /mnt/us/koreader/fbink /mnt/us/libkh/bin/fbink; do
         [ -x "$f" ] || continue
         if "$f" -e >/dev/null 2>&1; then
             FBINK=$f

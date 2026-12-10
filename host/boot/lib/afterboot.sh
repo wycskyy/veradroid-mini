@@ -627,9 +627,10 @@ weread_profile_aot_tick() {
     case "$_wa_cur_flt" in
         # space：云端预编译的 2.1.2 全量 AOT（mini-update.sh 同步来的，127 MB）。以前不在这里，充电时的热点编译会把它换成
         # 只编热点方法的 speed-profile（PW3 模板实测 127 MB space -> 80 MB speed-profile）。全量编过的不再动
-        space)
+        # speed / everything：云端全量包（0.4.57 起 1.9.7 也是全量，74 MB）。热点编译只会把它降成 speed-profile，同样不再动
+        space|speed|everything)
             return 0 ;;
-        speed-profile|speed|everything)
+        speed-profile)
             [ "${_wa_psz:-0}" -ge 8192 ] 2>/dev/null || return 0 ;;
         *)
             [ "${_wa_psz:-0}" -ge 8192 ] 2>/dev/null || [ "${_wa_rsz:-0}" -ge 8192 ] 2>/dev/null || return 0 ;;
@@ -875,6 +876,7 @@ after_boot() {
     # 审计 r108 #12：这个版本开过机了。reclaim.sh 只在这之后一天才清更新留下的回退副本（rootfs.bak / host.bak）；
     # 只在 boot-ok 不比 version 新时重写，所以它的时间就是“更新以后第一次成功开机”
     if [ ! -f $VD/state/boot-ok ] || [ ! $VD/state/boot-ok -nt $SYS/version ]; then mkdir -p $VD/state 2>/dev/null; : > $VD/state/boot-ok 2>/dev/null; fi
+    rm -f $VD/state/loop-kmod.pending 2>/dev/null   # 挂了 vdloop 的这次开到了 boot completed（common.sh vdloop_mount）
     # 有些机型/模拟器上 epd 收不到 Android 首帧，splash_end 的 FULL 也可能落在 e-ink 尚未就绪时；
     # 开机完成后再强制一次整页 GC16，避免停在原生 Kindle/黑屏。
     epd_send FULL

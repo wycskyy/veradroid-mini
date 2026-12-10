@@ -429,7 +429,7 @@ cmd_diagnose() {
         echo "  KFB_RGB565=$(effective_cfg KFB_RGB565 auto)"
         echo "  KFB_HZ=$(effective_cfg KFB_HZ auto)"
         echo "  SLEEP_WIFI_OFF=$(effective_cfg SLEEP_WIFI_OFF 0)"
-        echo "  CACHE_DEDUP_S=$(effective_cfg CACHE_DEDUP_S 30)"
+        echo "  CACHE_DEDUP_S=$(effective_cfg CACHE_DEDUP_S 3)"
 
         echo ""
         echo "[6] 挂载、磁盘与 Loop 状态"
@@ -469,8 +469,13 @@ cmd_diagnose() {
 
         echo ""
         echo "[9] 单应用 AOT 与 WeRead 目录权限"
-        _odex=$(ls -lh "$SYS/data/app/${_single}"*/oat/arm/base.odex 2>/dev/null | head -n 1 || true)
-        echo "  ${_single} base.odex: ${_odex:-missing}"
+        # Mini 没在跑时系统盘没挂上，$SYS/data/app 不存在：那时看不到 odex，不能报 missing（反馈 #118 就是这样误报的）
+        if [ -d "$SYS/data/app" ]; then
+            _odex=$(ls -lh "$SYS/data/app/${_single}"*/oat/arm/base.odex 2>/dev/null | head -n 1 || true)
+            echo "  ${_single} base.odex: ${_odex:-missing}"
+        else
+            echo "  ${_single} base.odex: 无法检查（Mini 没在运行，系统盘未挂载；请先启动 Mini 再生成报告）"
+        fi
         for _pkg in "$_single" com.tencent.weread.eink com.tencent.weread; do
             _fdir="$SYS/data/data/$_pkg/files"
             if [ -d "$_fdir" ]; then

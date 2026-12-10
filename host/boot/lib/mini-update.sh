@@ -241,12 +241,14 @@ mini_update_sync_aot() { # manifest_path tmp_dir
     [ -f "$_ma_oat/base.odex" ] && _ma_cur_sz=$(wc -c < "$_ma_oat/base.odex" 2>/dev/null | tr -d ' ')
     _ma_cur_flt=""
     [ -f "$_ma_oat/base.odex" ] && _ma_cur_flt=$(dd if="$_ma_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
-    # Already has a full pre-compiled odex (>= 30 MiB, compiled filter) + app image -> skip immediately
+    # 已经是全量编译（speed / everything，>= 30 MiB）：跳过。speed-profile / space 带 app image 的：清单里有全量包（aotfull_*）就升级，
+    # 没有才跳过（0.4.57：单核 1 GHz 替身上 1.9.7 冷启动 speed-profile 47 s 到 100 s 以上，全量 17-22 s；speed-profile 的热点记录只有 2.7 KB）
+    _ma_have_sp=
     case "$_ma_cur_flt" in
-        speed-profile|speed|everything|space)
-            if [ "${_ma_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && [ -s "$_ma_oat/base.art" ]; then
-                _ma_why=compiled; return 0
-            fi ;;
+        speed|everything)
+            if [ "${_ma_cur_sz:-0}" -ge 31457280 ] 2>/dev/null; then _ma_why=compiled; return 0; fi ;;
+        speed-profile|space)
+            if [ "${_ma_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && [ -s "$_ma_oat/base.art" ]; then _ma_have_sp=1; fi ;;
     esac
 
     _ma_apk_sha=$(_mu_sha256 "$_ma_app/base.apk")
@@ -267,12 +269,21 @@ mini_update_sync_aot() { # manifest_path tmp_dir
         5.*)       _ma_fam=pw6 ;;
         *)         _ma_fam=k49 ;;
     esac
-    _ma_url=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_url" "$_ma_man")
-    _ma_sha=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+    # 全量包（aotfull_*：只有 base.odex + meta.txt，不带 app image）优先；旧客户端只认 aot_*，那一组保持 speed-profile 不变
+    _ma_url=$(_mu_json_get "aotfull_${_ma_tag}_${_ma_fam}${_ma_sfx}_url" "$_ma_man")
+    _ma_sha=$(_mu_json_get "aotfull_${_ma_tag}_${_ma_fam}${_ma_sfx}_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+    _ma_full=1
+    if ! { _mu_valid_url "$_ma_url" && _mu_valid_sha256 "$_ma_sha"; }; then
+        _ma_full=
+        [ -n "$_ma_have_sp" ] && { _ma_why=compiled; return 0; }
+        _ma_url=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_url" "$_ma_man")
+        _ma_sha=$(_mu_json_get "aot_${_ma_tag}_${_ma_fam}${_ma_sfx}_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+    fi
     _mu_valid_url "$_ma_url" && _mu_valid_sha256 "$_ma_sha" || { _ma_skip "manifest has no aot_${_ma_tag}_${_ma_fam}${_ma_sfx} (install dir ${_ma_app##*/})"; return 0; }
 
-    # Require enough free space on $SYS/data before downloading
+    # Require enough free space on $SYS/data before downloading（全量包：下载约 25 MB + 解出 74 MB odex）
     _ma_need_kb=65536
+    [ -n "$_ma_full" ] && _ma_need_kb=143360
     [ "$_ma_tag" = "212" ] && _ma_need_kb=204800
     _ma_free_kb=$(df -k "$SYS/data" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
     if [ "${_ma_free_kb:-0}" -lt "$_ma_need_kb" ] 2>/dev/null; then
@@ -320,19 +331,30 @@ mini_update_sync_aot() { # manifest_path tmp_dir
     mkdir -p "$_ma_oat" 2>/dev/null || { rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true; return 0; }
     chmod 755 "$_ma_app/oat" "$_ma_oat" 2>/dev/null || true
     chown 1000:1000 "$_ma_app/oat" "$_ma_oat" 2>/dev/null || true
-    if tar -xOzf "$_ma_tgz" base.odex > "$_ma_oat/base.odex.tmp.$$" 2>/dev/null \
+    _ma_ok=
+    if [ -n "$_ma_full" ]; then
+        # 全量包没有 app image：旧的 base.art 是配 speed-profile 那份 odex 的，先删掉再换 odex
+        if tar -xOzf "$_ma_tgz" base.odex > "$_ma_oat/base.odex.tmp.$$" 2>/dev/null \
+            && [ -s "$_ma_oat/base.odex.tmp.$$" ] \
+            && chmod 644 "$_ma_oat/base.odex.tmp.$$" 2>/dev/null \
+            && { chown 1000:1000 "$_ma_oat/base.odex.tmp.$$" 2>/dev/null || true; } \
+            && rm -f "$_ma_oat/base.art" 2>/dev/null \
+            && mv -f "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.odex" 2>/dev/null; then _ma_ok=1; fi
+    elif tar -xOzf "$_ma_tgz" base.odex > "$_ma_oat/base.odex.tmp.$$" 2>/dev/null \
         && tar -xOzf "$_ma_tgz" base.art > "$_ma_oat/base.art.tmp.$$" 2>/dev/null \
         && [ -s "$_ma_oat/base.odex.tmp.$$" ] && [ -s "$_ma_oat/base.art.tmp.$$" ] \
         && chmod 644 "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null \
         && { chown 1000:1000 "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null || true; } \
         && mv -f "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.odex" 2>/dev/null \
-        && mv -f "$_ma_oat/base.art.tmp.$$" "$_ma_oat/base.art" 2>/dev/null; then
+        && mv -f "$_ma_oat/base.art.tmp.$$" "$_ma_oat/base.art" 2>/dev/null; then _ma_ok=1
+    fi
+    if [ -n "$_ma_ok" ]; then
         [ -n "${W:-}" ] && {
             [ -f "$W/compile.queue" ] && sed -i "/^com\.tencent\.weread\.eink\( \|\$\)/d" "$W/compile.queue" 2>/dev/null || true
             rm -f "$W/compile.nocode.com.tencent.weread.eink" 2>/dev/null || true
         }
         _ma_done=1
-        type t >/dev/null 2>&1 && t "mini-update: installed OTA AOT $_ma_tag/$_ma_fam into $_ma_oat"
+        type t >/dev/null 2>&1 && t "mini-update: installed OTA AOT $_ma_tag/$_ma_fam${_ma_full:+ (full speed)} into $_ma_oat"
     else
         rm -f "$_ma_oat/base.odex.tmp.$$" "$_ma_oat/base.art.tmp.$$" 2>/dev/null || true
         type t >/dev/null 2>&1 && t "mini-update: failed to install OTA AOT $_ma_tag/$_ma_fam (cleaned)"
@@ -391,6 +413,24 @@ weread_aot_autosync_tick() {
     : > "$W/weread.aot.sync.started"
     ( read -r _wat_pid _ < /proc/self/stat 2>/dev/null && { renice -n 19 -p "$_wat_pid" >/dev/null 2>&1; ionice -c 3 -p "$_wat_pid" >/dev/null 2>&1; }
       weread_aot_autosync ) </dev/null >>"$LOG" 2>&1 &
+}
+
+# 手动“检查更新”时顺带装 AOT：包（全量 25 MB，2.1.2 约 60 MB）下到 Kindle 的存储里，不下到 /tmp。
+# 以前传的是 $_mu_tmp（/tmp/mini-upd.$$，tmpfs，老机型只有几十 MB，还和 Kindle 自己的程序共用）：60 MB 的包把 /tmp 写满，
+# 下载失败（日志里只有 “AOT fetch failed (network or no room)”），写满的这段时间里 Kindle 自己用 /tmp 的程序也跟着出错。
+# 开机后自动同步（weread_aot_autosync）早就下在 aot-dl/ 里；这里用单独的 aot-upd.<pid>，两边同时跑也不会删到对方的文件。
+mini_update_aot_here() { # manifest
+    _mah_d="${VD:-/mnt/base-us/veradroid-mini}/aot-upd.$$"
+    rm -rf "${VD:-/mnt/base-us/veradroid-mini}"/aot-upd.* 2>/dev/null
+    _mah_free=$(df -k "${VD:-/mnt/base-us/veradroid-mini}" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
+    if [ "${_mah_free:-0}" -lt 102400 ] 2>/dev/null; then
+        type t >/dev/null 2>&1 && t "weread-aot-sync: skip (Kindle storage ${_mah_free}KB free, need 100 MB for the download)"
+        return 0
+    fi
+    mkdir -p "$_mah_d" 2>/dev/null || return 0
+    mini_update_sync_aot "$1" "$_mah_d" || true
+    rm -rf "$_mah_d" 2>/dev/null
+    return 0
 }
 
 mini_update_run() {
@@ -467,7 +507,7 @@ mini_update_run() {
     _mu_local=$(head -n 1 "$VD/build" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
     if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ]; then
         mini_update_sync_sqsh "$_mu_manifest" || true
-        mini_update_sync_aot "$_mu_manifest" "$_mu_tmp" || true
+        mini_update_aot_here "$_mu_manifest"
         _mu_cleanup
         mini_update_write_res "OK|uptodate|$_mu_build"
         type t >/dev/null 2>&1 && t "mini-update: already up to date ($_mu_build)"
@@ -677,7 +717,7 @@ mini_update_run() {
 
     # 8b. Optional OTA system.sqsh + one-time WeRead AOT acceleration pack (non-fatal)
     mini_update_sync_sqsh "$_mu_manifest" || true
-    mini_update_sync_aot "$_mu_manifest" "$_mu_tmp" || true
+    mini_update_aot_here "$_mu_manifest"
 
     # 9. Stamp $VD/build (and $VD/version if present) & mark pending cold-stop on next exit
     printf '%s\n' "$_mu_build" > "$VD/build.tmp.$$" 2>/dev/null \

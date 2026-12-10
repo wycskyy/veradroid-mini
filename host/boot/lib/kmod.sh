@@ -79,7 +79,15 @@ kmod_load() {
         if [ $m = binder ] && [ -f "$d/binder-compatbrk.ko" ] && zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_COMPAT_BRK=y'; then
             ko=$d/binder-compatbrk.ko
         fi
-        if insmod "$ko" $a 2>>$LOG; then t "kmod: loaded $m (${ko##*/})"; else t "kmod: insmod ${ko##*/} failed"; fi
+        # 3.0 / 3.10 的 zram 只有 LZO。ZRAM_LZ4=1（默认 0）：换成带 lz4 的那份（tools/kmod/zram-lz4，同一份 staging zram 源码 +
+        # 4.1.15 的 lib/lz4），加 vd_lz4=1 后 comp_algorithm 才列出 lz4，memory.sh zram_algo_lz4 照常挑它。没有这份就照旧。
+        if [ $m = zram ] && [ "${ZRAM_LZ4:-0}" = 1 ]; then
+            case "$(uname -r)" in 3.*)
+                zx=$VD/boot/kmod/extra/$(uname -r); [ "$d" = "${d%/$(uname -r)}/$(uname -r)" ] || zx=$zx/${d##*/}
+                [ -f "$zx/zram.ko" ] && grep -q vd_lz4 "$zx/zram.ko" 2>/dev/null && { ko=$zx/zram.ko; a="$a vd_lz4=1"; } ;;
+            esac
+        fi
+        if insmod "$ko" $a 2>>$LOG; then t "kmod: loaded $m (${ko#$VD/}${a:+ $a})"; else t "kmod: insmod ${ko##*/} failed"; fi
     done
     # 可选模块（只有 4.1 的套件有）：ZRAM_MB=0 时不加载
     kr=${d%%/$(uname -r)*}   # $VD/boot/kmod 或 $VD/kmod

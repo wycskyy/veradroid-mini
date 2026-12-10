@@ -207,6 +207,10 @@ slim_seed_aot() {
             _sa_cur_flt=$(dd if="$_sa_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         fi
         case "$_sa_cur_flt" in
+            # 全量编译（speed / everything，云端全量包不带 app image）：已经比镜像里的种子更好，不能被种子盖回去
+            speed|everything) [ "${_sa_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && continue ;;
+        esac
+        case "$_sa_cur_flt" in
             speed-profile|speed|everything|space)
                 if [ "${_sa_cur_sz:-0}" -ge "${_sa_src_sz:-1}" ] 2>/dev/null && [ -s "$_sa_oat/base.art" ]; then
                     continue
@@ -351,10 +355,12 @@ aot_fetch_pkg() { # pkg
     esac
 
     _af_oat="$_af_app/oat/arm"
-    if [ -f "$_af_oat/base.odex" ] && [ -s "$_af_oat/base.art" ]; then
+    if [ -f "$_af_oat/base.odex" ]; then
         _af_cur_flt=$(dd if="$_af_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         case "$_af_cur_flt" in
-            speed-profile|speed|everything|space) return 0 ;;
+            # 全量编译（云端全量包不带 app image）：不要再按索引下载 speed-profile 包把它换掉
+            speed|everything) return 0 ;;
+            speed-profile|space) [ -s "$_af_oat/base.art" ] && return 0 ;;
         esac
     fi
 

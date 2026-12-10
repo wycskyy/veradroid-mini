@@ -114,6 +114,17 @@ heap_fix() {
             _prop dalvik.vm.heapstartsize 24m
             _prop dalvik.vm.heapmaxfree 12m
             _prop dalvik.vm.heaptargetutilization 0.75
+            # 单核（PW3 / PW4 / KV / KO1 / KT3 / KT4）：真机诊断里微信读书阅读时每秒 0.7-1.8 次 GC、每次 300-800 ms，GC 后堆里只剩
+            # 1-5 % 空闲，单核上 GC 吃掉三到五成 CPU（同机型谁装的书 / 微读版本占内存多谁就卡）。low_ram 让前台堆不再按 2 倍长，
+            # 两次 GC 之间只有几 MB 余量。这里给前台应用更大的余量：GC 后至少留 6 MB、最多 24 MB、目标利用率 0.6，
+            # 代价是微信读书多占约 10 MB（单应用模式下只有它一个大户，有 zram）。HEAP_GC_ROOM=0 关掉（机型文件 / settings.conf）。
+            _hf_c1=${CPU_CORES:-$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)}
+            if [ "${_hf_c1:-1}" -le 1 ] 2>/dev/null && [ "${HEAP_GC_ROOM:-1}" != 0 ]; then
+                _prop dalvik.vm.heapminfree 6m
+                _prop dalvik.vm.heapmaxfree 24m
+                _prop dalvik.vm.heaptargetutilization 0.60
+                t "single-app 512MB single-core: GC headroom heapminfree 6m / heapmaxfree 24m / target 0.60"
+            fi
         fi
     fi
     _prop persist.sys.strictmode.disable true
@@ -872,7 +883,8 @@ loopdio_on() {
             echo loop$n > $W/loopdio.base; t "loop dio: /mnt/base-us (loop$n) direct"
         fi ;;
     esac
-    for l in $(img_loops); do loopdio_set $l 1 && t "loop dio: system image ($l) direct"; done
+    # loopdN 是 vdloop（common.sh vdloop_mount）：本来就不经过镜像的页缓存，没有 LOOP_SET_DIRECT_IO，不用设
+    for l in $(img_loops); do case $l in loopd*) continue ;; esac; loopdio_set $l 1 && t "loop dio: system image ($l) direct"; done
     return 0
 }
 loopdio_restore() {
@@ -905,16 +917,18 @@ dedup_start() {
     (
         while [ -f $W/pid ]; do
             if [ -f $W/frozen ] || [ -f $W/saver_frozen ]; then sleep 60; continue; fi
+            # CACHE_DEDUP_MIN_AVAIL_KB：可用内存低于它才丢（0 = 每次都丢）。0.4.1 起是“低于 80 MB 才丢、30 秒一次”，
+            # 但多数机器可用内存在 100 MB 以上，于是几乎从不去重，页缓存一直存三份、ext4 那一份被挤出去反复读盘。
+            _dd_min=${CACHE_DEDUP_MIN_AVAIL_KB:-0}
             _dd_av=$(awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} /^Buffers:/{b=$2} /^Cached:/{c=$2} END{print (a>0 ? a : f+b+c)+0}' /proc/meminfo 2>/dev/null)
-            # Only drop duplicate loop cache when MemAvailable < 80 MB so reading page cache & system.sqsh stay hot
-            if [ "${_dd_av:-0}" -gt 0 ] && [ "$_dd_av" -lt 81920 ] 2>/dev/null; then
+            if [ "${_dd_min:-0}" = 0 ] || { [ "${_dd_av:-0}" -gt 0 ] && [ "$_dd_av" -lt "$_dd_min" ] 2>/dev/null; }; then
                 "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" $bk 2>/dev/null
             fi
-            sleep ${CACHE_DEDUP_S:-30}
+            sleep ${CACHE_DEDUP_S:-3}
         done
     ) </dev/null >/dev/null 2>&1 &
     echo $! > $W/dedup.pid
-    t "cache dedup: dropping duplicate pages of $SYSTEM_IMG${bk:+ and $bk} every ${CACHE_DEDUP_S:-30}s (when avail < 80MB)"
+    t "cache dedup: dropping duplicate pages of $SYSTEM_IMG${bk:+ and $bk} every ${CACHE_DEDUP_S:-3}s (min avail ${CACHE_DEDUP_MIN_AVAIL_KB:-0} KB, 0 = always)"
 }
 dedup_stop() {
     p=$(cat $W/dedup.pid 2>/dev/null); rm -f $W/dedup.pid

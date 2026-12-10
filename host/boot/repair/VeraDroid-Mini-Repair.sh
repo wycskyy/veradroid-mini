@@ -2,7 +2,7 @@
 # Name: VeraDroid Mini 排障自检
 # Author: ajie / wenjin.jp
 # DontUseFBInk
-# VD_REPAIR_REV=2026120802
+# VD_REPAIR_REV=2026120901
 #
 # Safe, non-destructive diagnostic & repair scriptlet for VeraDroid Mini.
 # 100% isolated: NEVER deletes user books, Android data, or full VeraDroid.
@@ -105,6 +105,9 @@ if [ -n "$DIAG_STAGE" ]; then
             break
         fi
     done
+    # 回到 Kindle 的过程：stop.sh 自己的日志（/tmp，重启就没了）和冷启动那几步（USB 存储里，长按重启后还在；#116）
+    [ -r /tmp/veradroid-mini-stop.log ] && tail -c 131072 /tmp/veradroid-mini-stop.log > "$DIAG_STAGE/stop-run.log" 2>/dev/null || true
+    [ -r "$VD/logs/kindle-return.log" ] && tail -c 32768 "$VD/logs/kindle-return.log" > "$DIAG_STAGE/kindle-return.log" 2>/dev/null || true
     [ -r /proc/last_kmsg ] && tail -c 262144 /proc/last_kmsg > "$DIAG_STAGE/last_kmsg.txt" 2>/dev/null || true
     if [ -d /sys/fs/pstore ]; then
         for _ps in /sys/fs/pstore/*; do

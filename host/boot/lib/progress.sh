@@ -46,7 +46,9 @@ VP_FEN=$(vp_font $VPF/Amazon-Ember-Bold.ttf $VPF/AmazonEmberBold-Bold.ttf $VPF/A
 [ -n "$VP_FEN" ] || VP_FEN=$VP_FZB
 # 找一个能跑的 FBInk：每个候选真的跑一次 -e（KT6 上越狱自带的那个会段错误）。$@ = 额外的候选（放在前面）
 vp_fb_find() {
-    for f in "$@" "${VD:-/mnt/base-us/veradroid-mini}/bin/fbink" /mnt/us/libkh/bin/fbink /mnt/us/koreader/fbink /usr/bin/fbink /usr/local/bin/fbink; do
+    vf_mtk=   # MTK 屏先试 fbink-mtk（认得 KT7 / PW7，见 common.sh 的 fbink_probe）
+    case "$(cat /sys/class/graphics/fb0/name 2>/dev/null)" in hwtcon*) vf_mtk="${VD:-/mnt/base-us/veradroid-mini}/bin/fbink-mtk" ;; esac
+    for f in "$@" $vf_mtk "${VD:-/mnt/base-us/veradroid-mini}/bin/fbink" /mnt/us/libkh/bin/fbink /mnt/us/koreader/fbink /usr/bin/fbink /usr/local/bin/fbink; do
         [ -n "$f" ] && [ -x "$f" ] || continue
         e=$("$f" -e 2>/dev/null) || continue
         w=$(printf '%s' "$e" | tr ';' '\n' | sed -n 's/^viewWidth=//p' | head -1)

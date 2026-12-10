@@ -1,0 +1,1 @@
+vdloop.ko built against t41-oa2-5102-gap41 (tools/kmod/build-vdloop.sh); imported CRCs equal 4.1.15_Oasis2+Oasis3_5.12.2-5.12.3_1c6a1e74af; wake_up_process CRC set to the device's (only the task_struct pointer is passed)

@@ -293,6 +293,7 @@ fi
 _bad=
 for _s in "$REPO_DIR"/host/boot/kmod/*/*/; do
     _r=$(basename "$(dirname "$_s")")
+    [ "$_r" = extra ] && continue   # optional modules (vdloop / zram lz4), checked below
     _ms="binder uinput"
     case $_r in 3.10.53-lab126) _vm='vermagic=3.10.53-lab126 preempt mod_unload ARMv7 p2v8' ;; 4.1.15-lab126) _vm='vermagic=4.1.15-lab126 SMP preempt mod_unload modversions ARMv7 p2v8' ;;
         3.0.35-lab126) _ms="binder zram"; _vm='vermagic=3.0.35-lab126 '; grep -q PREEMPT "$_s/uname-v" && _vm='vermagic=3.0.35-lab126 preempt mod_unload ARMv7 p2v8' ;;
@@ -304,6 +305,30 @@ if [ -z "$_bad" ] && [ "$(ls -d "$REPO_DIR"/host/boot/kmod/4.1.15-lab126/*/ | wc
     ok "boot/kmod sets complete (binder/uinput + vermagic + uname-v)"
 else
     fail "boot/kmod set broken:$_bad"
+fi
+
+# 2026-12-09: boot/kmod/extra = optional modules. vdloop.ko for every 4.1.15 set (same set names, 4.1 vermagic), for KT3 and the
+# three 3.0.35 builds; zram.ko there only for 3.x (lz4 build: has the vd_lz4 parameter). Off by default: common.sh vdloop_mount
+# only with state/loop-kmod=1, kmod.sh only swaps zram with ZRAM_LZ4=1.
+_bad=
+_x=$REPO_DIR/host/boot/kmod/extra
+for _s in "$REPO_DIR"/host/boot/kmod/4.1.15-lab126/*/; do
+    _n=$(basename "$_s")
+    LC_ALL=C grep -aqF 'vermagic=4.1.15-lab126 SMP preempt mod_unload modversions ARMv7 p2v8' "$_x/4.1.15-lab126/$_n/vdloop.ko" 2>/dev/null || _bad="$_bad 4.1/$_n"
+done
+for _k in 3.10.53-lab126/kt3-5162 3.0.35-lab126 3.0.35-lab126/kv-565 3.0.35-lab126/pw2-5451; do
+    _vm="vermagic=${_k%%/*} preempt mod_unload ARMv7 p2v8"; [ "$_k" = 3.0.35-lab126/pw2-5451 ] && _vm='vermagic=3.0.35-lab126 mod_unload ARMv7 p2v8'
+    for _m in vdloop zram; do LC_ALL=C grep -aqF "$_vm" "$_x/$_k/$_m.ko" 2>/dev/null || _bad="$_bad $_k/$_m"; done
+    LC_ALL=C grep -aq 'vd_lz4' "$_x/$_k/zram.ko" 2>/dev/null || _bad="$_bad $_k/zram-lz4"
+done
+ls "$_x"/4.1.15-lab126/*/zram.ko >/dev/null 2>&1 && _bad="$_bad 4.1-zram-in-boot-extra"
+if [ -z "$_bad" ] && grep -q 'vdloop_mount "$1" "$2" && return 0' "$REPO_DIR/host/boot/lib/common.sh" \
+   && grep -q '_vm_on=${LOOP_KMOD:-$(cat "$VD/state/loop-kmod" 2>/dev/null)}' "$REPO_DIR/host/boot/lib/common.sh" \
+   && grep -q 'ZRAM_LZ4=0 ' "$REPO_DIR/host/boot/lib/settings.sh" \
+   && grep -q 'vdloop_attach "$_slm_img"' "$REPO_DIR/host/boot/lib/squashfs.sh"; then
+    ok "boot/kmod/extra: vdloop for every set + zram lz4 for 3.x, both opt-in"
+else
+    fail "boot/kmod/extra incomplete or not opt-in:$_bad"
 fi
 
 # 2026-12-08: no compile while system_server is younger than COMPILE_SS_SETTLE_S (watchdog loop on soft restart)

@@ -1,0 +1,2 @@
+vdloop.ko + zram.ko (lz4) for the kv-565 3.0.35 set: the old30/src-kv-565 tree of build30.sh (device config).
+See ../BUILD-NOTES. Not loaded on an emulator (no emulator for these firmwares).

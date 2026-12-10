@@ -34,6 +34,8 @@ public class KioskActivity extends Activity {
         View blank = new View(this);
         blank.setBackgroundColor(Color.WHITE);
         setContentView(blank);
+        // 阅读时的时间 / 电量小窗（设置开着才起；开机时桌面先起来，这里是它最早能起的地方）
+        if (StatusOverlayService.enabled()) StatusOverlayService.send(this, StatusOverlayService.ACTION_SHOW);
         tryLaunchNow(true);
     }
 

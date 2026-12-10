@@ -346,9 +346,9 @@ compile_battery_ok() {
     case "$b" in ''|*[!0-9]*) return 0 ;; esac
     # 机型文件 COMPILE_CHARGING_ONLY=1（单核老机型）：以前只在充电时编。用户报告（PW4，0.8.8）：一直用电池看书的人，应用永远
     # 不会被编（日志里每 5 分钟一条 "paused (… not charging)"，好几次开机都是），微信读书一直解释执行，“还是比较卡”。
-    # 现在电池上电量够（COMPILE_BATT_MIN，默认 40 %）也编：dex2oat 仍是 nice 19 + IO 空闲、单线程，用户在用且内存紧时
+    # 现在电池上电量够（COMPILE_BATT_MIN，默认 20 %，0.4.60 起；以前 40 % 让一直 30 % 多电量看书的人永远编不上）也编：dex2oat 仍是 nice 19 + IO 空闲、单线程，用户在用且内存紧时
     # 让路（compile_mem_need / babysit），屏保冻结时停着。COMPILE_BATT_MIN=101 = 回到只在充电时编。
-    [ "$COMPILE_CHARGING_ONLY" = 1 ] && { [ "$b" -ge "${COMPILE_BATT_MIN:-40}" ]; return; }
+    [ "$COMPILE_CHARGING_ONLY" = 1 ] && { [ "$b" -ge "${COMPILE_BATT_MIN:-20}" ]; return; }
     [ "$b" -ge 20 ]
 }
 mem_avail_mb() { awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} /^Cached:/{c=$2} END{print int((a ? a : f + c) / 1024)}' /proc/meminfo; }
@@ -834,6 +834,14 @@ compile_worker() {
     trap '[ "$(cat $W/compile.pid 2>/dev/null)" = "'"$cw_pid"'" ] && { compile_props_restore; rm -f $W/compile.pid; rm -rf $W/compile.lock; }' EXIT
     compile_props_restore
     compile_keep_cleanup
+    # 云端预编译（slim.sh aot_fetch_pkg）下载 / 解压到一半被打断（返回 Kindle、关机、Android 停了）留在系统盘上的
+    # .vd-aot.<包>.tar.gz（最大约 60 MB）和 .vd-aot.ext.<pid>/（最大约 190 MB）：以前没人删，系统盘越用越满
+    # （2026-12-09 反馈：老 Kindle Mini 每次升级后剩余空间都在变小）。只删半小时前的，正在下载的那份不动。
+    for caf in $SYS/data/.vd-aot.*; do
+        [ -e "$caf" ] || continue
+        [ -n "$(find "$caf" -maxdepth 0 -mmin +30 2>/dev/null)" ] || continue
+        rm -rf "$caf" 2>/dev/null && t "compile: removed leftover ${caf##*/} from an interrupted cloud AOT download"
+    done
     idx=$(cat $W/compile.index 2>/dev/null || echo 0); gaveup=
     while [ -s $CQ ]; do
         # 容器没了就结束（stop.sh 也会按 pid 杀掉本进程）
@@ -850,7 +858,7 @@ compile_worker() {
         rm -f $W/compile.settle
         # 冻结（回到 Kindle / 屏保 / 空闲冻结）时 Android 里的命令会一直卡住：等解冻
         if [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ]; then compile_status state=waiting reason=frozen "index=$idx" "total=$(cat $W/compile.total)" "last=$last"; compile_nap 30 || break; continue; fi
-        if ! compile_battery_ok; then compile_status state=paused reason=battery "index=$idx" "total=$(cat $W/compile.total)" "last=$last" "msg=电量低，应用优化暂停：充电或电量回到 $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-40} || echo 20) % 以上会继续（没优化完的应用会慢一些）"; t "compile: paused (battery $(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)%, not charging, need $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-40} || echo 20)%)"; compile_nap 300 || break; continue; fi
+        if ! compile_battery_ok; then compile_status state=paused reason=battery "index=$idx" "total=$(cat $W/compile.total)" "last=$last" "msg=电量低，应用优化暂停：充电或电量回到 $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20) % 以上会继续（没优化完的应用会慢一些）"; t "compile: paused (battery $(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)%, not charging, need $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-20} || echo 20)%)"; compile_nap 300 || break; continue; fi
         tot=$(cat $W/compile.total 2>/dev/null)
         # 上次因为“在用 + 内存紧”停过：等用户不用了（COMPILE_IDLE_S 秒没摸屏）再开始，免得开了又停
         if [ -f $W/compile.needidle ] && compile_user_active; then
