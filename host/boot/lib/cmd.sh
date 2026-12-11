@@ -875,7 +875,7 @@ cmd_listen() {
                  else
                      android_panel_open
                  fi ;;
-        full|fl_up|fl_down|wm_up|wm_down|mode_fast|mode_clear|statusbar|wereadcover|nativepanel|panel_android)
+        full|fl_up|fl_down|fl_toggle|wm_up|wm_down|mode_fast|mode_clear|statusbar|wereadcover|nativepanel|panel_android)
                  type native_panel_cmd >/dev/null 2>&1 && native_panel_cmd "$c" "$a" ;;
         savertrans)
                  case "$a" in

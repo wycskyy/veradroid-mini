@@ -127,6 +127,28 @@ native_panel_fl_step() { # $1 = +2 or -2
     return 0
 }
 
+# 一键开关背光（#191 #193，代替极速面板里容易误触的“返回 Kindle”）：亮着就记下当前亮度再关掉，关着就恢复记下的亮度
+native_panel_fl_toggle() {
+    _np_p=com.lab126.powerd
+    _np_cur=$(vd_timeout 5 lipc-get-prop "$_np_p" flIntensity 2>/dev/null)
+    numeric "$_np_cur" || return 0
+    if [ "$_np_cur" -gt 0 ]; then
+        echo "$_np_cur" > "$SYS/fl.last" 2>/dev/null
+        _np_n=0
+    else
+        _np_n=$(cat "$SYS/fl.last" 2>/dev/null)
+        numeric "$_np_n" && [ "$_np_n" -gt 0 ] || _np_n=8
+    fi
+    if type light_set >/dev/null 2>&1; then
+        light_set "$_np_n"
+        [ "$_np_n" = 0 ] && type fl_off_sysfs >/dev/null 2>&1 && fl_off_sysfs
+    else
+        vd_timeout 5 lipc-set-prop -i "$_np_p" flIntensity "$_np_n" >/dev/null 2>&1
+    fi
+    type t >/dev/null 2>&1 && t "nativepanel: light toggle $_np_cur -> $_np_n"
+    return 0
+}
+
 native_panel_mode_apply() { # $1 = fast | clear
     # 只写 KFB_SMOOTH：档位自己会展开 MODE/HOLD/SETTLE（smooth_apply）。以前顺手写的 KFB_MODE/HOLD/SETTLE 原值留在
     # settings.conf 里，之后切回“自定义”会带着这组旧值。
@@ -155,6 +177,7 @@ native_panel_cmd() { # $1 = command from vdminipanel FIFO, $2 = optional arg
         full)        type epd_send >/dev/null 2>&1 && epd_send FULL ;;
         fl_up)       native_panel_fl_step 2 ;;
         fl_down)     native_panel_fl_step -2 ;;
+        fl_toggle)   native_panel_fl_toggle ;;
         wm_up)       native_panel_wm_step 2 ;;
         wm_down)     native_panel_wm_step -2 ;;
         mode_fast)   native_panel_mode_apply fast ;;

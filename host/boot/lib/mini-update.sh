@@ -515,6 +515,21 @@ mini_update_run() {
             _mu_local=
         fi
     fi
+    # 版本一样、但在用的 MiniStub 不是这个版本的（#197 KO2 2026-12-11：删掉镜像重装以后，安装脚本写入新的 system.sqsh 时删掉了
+    # $SYS/apks/MiniStub.apk，退回镜像里自带的旧版，面板里没有“阅读时显示时间电量”；版本号已经是最新，在线更新就再也不补）：
+    # 重新套一次更新（MiniStub 跟着换），每个版本只试一次
+    if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ] && _mu_valid_sha256 "$_mu_apk_sha" && [ ! -f "$VD/state/mu.stub.$_mu_build" ]; then
+        _mu_cur_apk=
+        for _mu_c in "$SYS/apks/MiniStub.apk" "$SYS/rootfs/system/priv-app/MiniStub/MiniStub.apk" "$SYS/system/priv-app/MiniStub/MiniStub.apk"; do
+            [ -f "$_mu_c" ] && { _mu_cur_apk=$_mu_c; break; }
+        done
+        if [ -n "$_mu_cur_apk" ] && command -v sha256sum >/dev/null 2>&1 &&
+           [ "$(sha256sum "$_mu_cur_apk" 2>/dev/null | cut -d' ' -f1)" != "$_mu_apk_sha" ]; then
+            mkdir -p "$VD/state" 2>/dev/null; : > "$VD/state/mu.stub.$_mu_build" 2>/dev/null
+            type t >/dev/null 2>&1 && t "mini-update: $_mu_build installed but MiniStub differs from the manifest ($_mu_cur_apk), re-applying"
+            _mu_local=
+        fi
+    fi
     if [ -n "$_mu_local" ] && [ "$_mu_local" = "$_mu_build" ]; then
         mini_update_sync_sqsh "$_mu_manifest" || true
         mini_update_aot_here "$_mu_manifest"

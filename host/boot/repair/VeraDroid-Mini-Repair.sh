@@ -108,6 +108,8 @@ if [ -n "$DIAG_STAGE" ]; then
     # 回到 Kindle 的过程：stop.sh 自己的日志（/tmp，重启就没了）和冷启动那几步（USB 存储里，长按重启后还在；#116）
     [ -r /tmp/veradroid-mini-stop.log ] && tail -c 131072 /tmp/veradroid-mini-stop.log > "$DIAG_STAGE/stop-run.log" 2>/dev/null || true
     [ -r "$VD/logs/kindle-return.log" ] && tail -c 32768 "$VD/logs/kindle-return.log" > "$DIAG_STAGE/kindle-return.log" 2>/dev/null || true
+    # 进出屏保的详细记录（锁屏后解不开时看它：powerd 每次轮询到的状态、核对补做；#192）
+    for _sl in sleep.log.1 sleep.log; do [ -r "$VD/logs/$_sl" ] && tail -c 32768 "$VD/logs/$_sl" > "$DIAG_STAGE/$_sl" 2>/dev/null || true; done
     [ -r /proc/last_kmsg ] && tail -c 262144 /proc/last_kmsg > "$DIAG_STAGE/last_kmsg.txt" 2>/dev/null || true
     if [ -d /sys/fs/pstore ]; then
         for _ps in /sys/fs/pstore/*; do

@@ -856,7 +856,9 @@ static int cmd_panel(int argc, char **argv) {
         { x0, r1, col_w, btn_h, "全屏刷新",    "Full Refresh",  "full",          0xFF },
         { x1, r1, col_w, btn_h, "模式：极速",  "Mode: Fast",    "mode_fast",     0xFF },
         { x0, r2, col_w, btn_h, "模式：清晰",  "Mode: Clear",   "mode_clear",    0xFF },
-        { x1, r2, col_w, btn_h, "返回 Kindle", "Return Kindle", "exit",          0xFF },
+        /* #191 #193：卡顿时容易误触“返回 Kindle”，误触后要等很久重新开机；换成一键开关背光。
+         * 返回 Kindle 仍在完整面板里，长按左下角也能回去 */
+        { x1, r2, col_w, btn_h, "背光 开/关",  "Light On/Off",  "fl_toggle",     0xFF },
         { x0, r3, col_w, btn_h, "完整面板",    "Full Panel",    "panel_android", 0xFF },
         { x1, r3, col_w, btn_h,
           wifi_on ? "Wi-Fi：开" : "Wi-Fi：关",

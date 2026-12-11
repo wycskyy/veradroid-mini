@@ -173,7 +173,7 @@ public class MiniPanelActivity extends Activity {
                         txtDiagStatus.setText(msg);
                         txtDiagStatus.setVisibility(View.VISIBLE);
                     }
-                    Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                    InkUi.toast(MiniPanelActivity.this, msg, true);
                 } else {
                     String err = res.substring(4).trim();
                     if (err.isEmpty()) err = "请检查 Wi-Fi 连接";
@@ -182,7 +182,7 @@ public class MiniPanelActivity extends Activity {
                         txtDiagStatus.setText(msg);
                         txtDiagStatus.setVisibility(View.VISIBLE);
                     }
-                    Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                    InkUi.toast(MiniPanelActivity.this, msg, true);
                 }
                 return;
             }
@@ -197,7 +197,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                InkUi.toast(MiniPanelActivity.this, msg, true);
                 return;
             }
             handler.postDelayed(this, 1000L);
@@ -256,7 +256,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                InkUi.toast(MiniPanelActivity.this, msg, true);
                 return;
             }
             if (updatePollAttempts >= 150) {
@@ -271,7 +271,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                InkUi.toast(MiniPanelActivity.this, msg, true);
                 return;
             }
             handler.postDelayed(this, 1000L);
@@ -308,7 +308,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                InkUi.toast(MiniPanelActivity.this, msg, true);
                 return;
             }
             if (cleanPollAttempts >= 30) {
@@ -323,7 +323,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_LONG).show();
+                InkUi.toast(MiniPanelActivity.this, msg, true);
                 return;
             }
             handler.postDelayed(this, 500L);
@@ -596,6 +596,7 @@ public class MiniPanelActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setClickable(true);
         GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setCornerRadius(dp(10));   // 和完整版桌面同一套：圆角细框
         cardBg.setColor(Color.WHITE);
         cardBg.setStroke(dp(2), Color.BLACK);
         card.setBackground(cardBg);
@@ -683,6 +684,7 @@ public class MiniPanelActivity extends Activity {
         lightMid.addView(txtLight);
 
         seekLight = new SeekBar(this);
+        InkUi.styleSeekBar(this, seekLight);   // 墨水屏外观：白底黑框轨道、黑色进度、方块拖块
         seekLight.setMax(lightMax);
         seekLight.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -741,6 +743,7 @@ public class MiniPanelActivity extends Activity {
         warmthMid.addView(txtWarmth);
 
         seekWarmth = new SeekBar(this);
+        InkUi.styleSeekBar(this, seekWarmth);   // 墨水屏外观：白底黑框轨道、黑色进度、方块拖块
         seekWarmth.setMax(lightMax);
         seekWarmth.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -788,9 +791,7 @@ public class MiniPanelActivity extends Activity {
                 // 老机型（512 MB 级：PW3 / PW4 / Voyage / Oasis / KT4 等）上“清晰”用最准的灰度刷新，每次刷新明显更慢；
                 // 用户诊断里同机型“觉得卡”的一组选清晰的比例高得多，点的时候说一声（只提示，不拦）
                 if (smoothMode != 3 && isSlowDevice()) {
-                    Toast.makeText(MiniPanelActivity.this,
-                            "清晰档在这台机器上刷新会明显变慢，翻页、滚动觉得卡可以换回“均衡”",
-                            Toast.LENGTH_LONG).show();
+                    InkUi.toast(MiniPanelActivity.this, "清晰档在这台机器上刷新会明显变慢，翻页、滚动觉得卡可以换回“均衡”", true);
                 }
                 setSmoothMode(3);
             }
@@ -909,13 +910,13 @@ public class MiniPanelActivity extends Activity {
         btnQuitFull.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                new AlertDialog.Builder(MiniPanelActivity.this)
-                        .setTitle("完全退出 VeraDroid Mini")
-                        .setMessage("将彻底关闭 Android 容器并释放全部内存（不保留后台冻结），确定退出吗？")
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("完全退出", new DialogInterface.OnClickListener() {
+                new InkUi.Builder(MiniPanelActivity.this)
+                        .title("完全退出 VeraDroid Mini")
+                        .message("将彻底关闭 Android 容器并释放全部内存（不保留后台冻结），确定退出吗？")
+                        .negative("取消", null)
+                        .positive("完全退出", new Runnable() {
                             @Override
-                            public void onClick(DialogInterface dialog, int which) {
+                            public void run() {
                                 KfbBridge.sendCmd("quit_full");
                                 closePanel();
                             }
@@ -1036,7 +1037,7 @@ public class MiniPanelActivity extends Activity {
                     txtDiagStatus.setText(msg);
                     txtDiagStatus.setVisibility(View.VISIBLE);
                 }
-                Toast.makeText(MiniPanelActivity.this, msg, Toast.LENGTH_SHORT).show();
+                InkUi.toast(MiniPanelActivity.this, msg, false);
             }
         });
         moreContainer.addView(extraRow);
@@ -1194,25 +1195,25 @@ public class MiniPanelActivity extends Activity {
                 break;
             }
         }
-        new AlertDialog.Builder(this)
-                .setTitle("选择屏幕方向")
-                .setSingleChoiceItems(labels, curIdx, new DialogInterface.OnClickListener() {
+        final int prevF = prev;
+        new InkUi.Builder(this)
+                .title("选择屏幕方向")
+                .items(labels, curIdx, new InkUi.OnPick() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        dialog.dismiss();
+                    public void pick(int which) {
                         if (which < 0 || which >= ROTATE_PRESETS.length) return;
                         final int next = ROTATE_PRESETS[which];
-                        if (next == prev) return;
-                        final boolean axisChanged = ((prev % 180) != (next % 180));
+                        if (next == prevF) return;
+                        final boolean axisChanged = ((prevF % 180) != (next % 180));
                         final String label = formatRotateName(next);
                         if (axisChanged) {
-                            new AlertDialog.Builder(MiniPanelActivity.this)
-                                    .setTitle("切换屏幕方向")
-                                    .setMessage("切换为「" + label + "」将重启 Mini（防误触确认），确定继续吗？")
-                                    .setNegativeButton("取消", null)
-                                    .setPositiveButton("确认切换", new DialogInterface.OnClickListener() {
+                            new InkUi.Builder(MiniPanelActivity.this)
+                                    .title("切换屏幕方向")
+                                    .message("切换为「" + label + "」将重启 Mini（防误触确认），确定继续吗？")
+                                    .negative("取消", null)
+                                    .positive("确认切换", new Runnable() {
                                         @Override
-                                        public void onClick(DialogInterface d2, int w2) {
+                                        public void run() {
                                             applyRotate(next, true, label);
                                         }
                                     })
@@ -1222,7 +1223,7 @@ public class MiniPanelActivity extends Activity {
                         }
                     }
                 })
-                .setNegativeButton("取消", null)
+                .negative("取消", null)
                 .show();
     }
 
@@ -1238,7 +1239,7 @@ public class MiniPanelActivity extends Activity {
             txtDiagStatus.setText(msg);
             txtDiagStatus.setVisibility(View.VISIBLE);
         }
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        InkUi.toast(this, msg, false);
     }
 
     private void startDiagUpload() {
@@ -1455,6 +1456,7 @@ public class MiniPanelActivity extends Activity {
     private void styleButton(TextView tv, boolean active) {
         tv.setTextColor(active ? Color.WHITE : Color.BLACK);
         GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(10));   // 和完整版桌面同一套：圆角细框
         bg.setColor(active ? Color.BLACK : Color.WHITE);
         bg.setStroke(dp(2), Color.BLACK);
         bg.setCornerRadius(dp(6));
