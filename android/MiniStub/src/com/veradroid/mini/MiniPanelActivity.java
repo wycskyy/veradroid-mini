@@ -30,7 +30,7 @@ import java.util.Map;
 public class MiniPanelActivity extends Activity {
     private static final long USER_EDIT_GUARD_MS = 1500L;
     private static final String DEFAULT_BUILD = "0.3.0";
-    private static final int[] FLASH_PRESETS = {0, 5, 10, 15, 20, 50, 100};
+    private static final int[] FLASH_PRESETS = {0, 1, 5, 10, 15, 20, 50, 100};   // 1 = 每页全刷（#376）
     private static final int[] ROTATE_PRESETS = {0, 90, 180, 270};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -982,7 +982,7 @@ public class MiniPanelActivity extends Activity {
             });
         }
         if (pageKeysHw) {
-            btnPageKeysSwap = makeFlexButton("翻页键：默认", toggleRow, dp(8));
+            btnPageKeysSwap = makeFlexButton("翻页键 / 蓝牙翻页器：默认", toggleRow, dp(8));
             btnPageKeysSwap.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -1071,6 +1071,17 @@ public class MiniPanelActivity extends Activity {
         });
         moreContainer.addView(clockRow);
 
+        // 阅读与耗电统计（功能清单 R16，反馈 #386）：读书时长按天 / 周、每小时掉电、休眠掉电。数据只在本机（ReadStats）
+        LinearLayout statsRow = makeRow(dp(8));
+        TextView btnStats = makeFlexButton("阅读与耗电统计", statsRow, 0);
+        btnStats.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showStats();
+            }
+        });
+        moreContainer.addView(statsRow);
+
         // More Row C: One-Click Diagnostic Log Upload + Online Update Check + Cache Clean
         LinearLayout diagRow = makeRow(dp(8));
         btnUploadDiag = makeFlexButton("上传日志", diagRow, 0);
@@ -1095,6 +1106,15 @@ public class MiniPanelActivity extends Activity {
             }
         });
         moreContainer.addView(diagRow);
+        // More Row D: 卸载（FB-385：新固件装不了 KUAL；先选方式再确认，见 MiniUninstall）
+        LinearLayout uninstallRow = makeRow(dp(8));
+        makeFlexButton("卸载 Mini…", uninstallRow, 0).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                MiniUninstall.show(MiniPanelActivity.this);
+            }
+        });
+        moreContainer.addView(uninstallRow);
         card.addView(moreContainer);
 
         txtDiagStatus = new TextView(this);
@@ -1115,6 +1135,28 @@ public class MiniPanelActivity extends Activity {
         cardLp.topMargin = dp(8);
         backdrop.addView(card, cardLp);
         return backdrop;
+    }
+
+    private void showStats() {
+        String text = ReadStats.report(this, singleApp);
+        // 看统计时面板别到 45 秒自己关掉（对话框上的点按不经过面板的 onUserInteraction），看完再重新计时
+        handler.removeCallbacks(idleCloseTask);
+        android.app.Dialog d = new InkUi.Builder(this)
+                .title("阅读与耗电统计")
+                .message(text)
+                .scrollable()
+                .positive("关闭", null)
+                .show();
+        if (d == null) {
+            resetIdleClose();
+            return;
+        }
+        d.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(android.content.DialogInterface di) {
+                if (!isFinishing()) resetIdleClose();
+            }
+        });
     }
 
     private void stepLight(int delta) {
@@ -1353,7 +1395,8 @@ public class MiniPanelActivity extends Activity {
         } else if (wifiConnected) {
             btnWifi.setText("Wi-Fi：已连接");
         } else {
-            btnWifi.setText("Wi-Fi：未连接");
+            // 老固件（KPW2 等）读不到网络名和 IP：不能说“未连接”（群反馈：明明连着却显示未连接），只说开着
+            btnWifi.setText("Wi-Fi：开");
         }
         styleButton(btnWifi, wifiOn);
         if (btnDirectBoot != null) {
@@ -1385,7 +1428,7 @@ public class MiniPanelActivity extends Activity {
             styleButton(btnSaverTrans, saverTransOn);
         }
         if (btnPageKeysSwap != null) {
-            btnPageKeysSwap.setText(pageKeysSwap ? "翻页键：对调" : "翻页键：默认");
+            btnPageKeysSwap.setText(pageKeysSwap ? "翻页键 / 蓝牙翻页器：对调" : "翻页键 / 蓝牙翻页器：默认");
             styleButton(btnPageKeysSwap, pageKeysSwap);
         }
     }
@@ -1401,6 +1444,7 @@ public class MiniPanelActivity extends Activity {
 
     private static String formatFlashText(int pages) {
         if (pages <= 0) return "全刷：关";
+        if (pages == 1) return "全刷：每页";
         return "全刷：" + pages + "页";
     }
 

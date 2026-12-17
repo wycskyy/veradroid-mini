@@ -1,6 +1,6 @@
 #!/bin/sh
 # binder.ko + uinput.ko built against Amazon's own kernel source (Kindle_src_<fw>_<id>.tar.gz ->
-# gplrelease/linux-4.1.15.tar.gz). on the build host. Unlike build-imx41.sh nothing is guessed or patched:
+# gplrelease/linux-4.1.15.tar.gz). Runs ON the build host. Unlike build-imx41.sh nothing is guessed or patched:
 # the tree is Amazon's, the config is the device's /proc/config.gz, and the module __versions are left as
 # modpost wrote them. The script fails unless every imported symbol's CRC equals the device kernel's.
 #
@@ -45,7 +45,7 @@ if grep -q 'usb_gadget_chg_det_sync(' "$PM/bd71827-power.c" 2>/dev/null && ! gre
 fi
 if [ ! -f "$T/vmlinux" ] || ! cmp -s "$CFG" "$T/.vd-config"; then
     cp "$CFG" "$T/.config"
-    docker run --rm $LIMITS -v "$AOSP_WORK":"$AOSP_WORK" -w "$T" vdaosp:7.1 sh -c "
+    docker run --rm $LIMITS -v $AOSP_WORK:$AOSP_WORK -w "$T" vdaosp:7.1 sh -c "
         set -e; export ARCH=arm CROSS_COMPILE=$TC
         (nice -n 12 make olddefconfig || yes '' | nice -n 12 make oldconfig) > $W/amz-$NAME.olddefconfig.log 2>&1
         nice -n 12 make -j4 $LV KBUILD_SYMTYPES=1 KBUILD_MODPOST_WARN=1 vmlinux modules > $W/amz-$NAME.kbuild.log 2>&1 || { tail -30 $W/amz-$NAME.kbuild.log; exit 1; }
@@ -70,7 +70,7 @@ rm -rf "amz-uinput-$NAME"; mkdir -p "amz-uinput-$NAME"
 cp "$T/drivers/input/misc/uinput.c" "$T/drivers/input/input-compat.h" "amz-uinput-$NAME/"
 sed -i 's|"../input-compat.h"|"input-compat.h"|' "amz-uinput-$NAME/uinput.c"
 printf 'obj-m := uinput.o\nccflags-y := -fno-pic -I$(src)\n' > "amz-uinput-$NAME/Makefile"
-docker run --rm $LIMITS -v "$AOSP_WORK":"$AOSP_WORK" -w "$T" vdaosp:7.1 sh -c "
+docker run --rm $LIMITS -v $AOSP_WORK:$AOSP_WORK -w "$T" vdaosp:7.1 sh -c "
     export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$W/amz-uinput-$NAME modules >/dev/null; chmod -R a+rwX $W/amz-uinput-$NAME 2>/dev/null || true"
 for m in "amz-binder-$NAME/binder.ko" "amz-uinput-$NAME/uinput.ko"; do
     python3 "$HERE/modcrc.py" check "$m" "$CRCS" > "$m.crccheck" || { grep -v '^OK' "$m.crccheck"; echo "$m: CRCs differ from the device" >&2; exit 1; }

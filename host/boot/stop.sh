@@ -10,6 +10,8 @@ for m in settings squashfs memory memkeep freeze framework container input netwo
 [ "$1" = "--stale" ] || { test_on && tup > $W/test.stop0 2>/dev/null; }
 [ "$1" = "--stale" ] || echo "[$(date +%H:%M:%S)] stop.sh called (parent $PPID: $(tr '\000' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-120))${VD_STOP_REASON:+ reason: $VD_STOP_REASON}" >> $LOG
 STALE=; [ "$1" = "--stale" ] && STALE=1
+# 阅读时长（readstat.sh）：攒在 $W/rd.cur 里还没写出去的一段先记下来（完全退出 / 看门狗已被杀时也不丢）
+[ -f "$VD/boot/lib/readstat.sh" ] && . "$VD/boot/lib/readstat.sh" && rd_flush 2>/dev/null
 # --stale 的快速路径（社区报告：上一次退出得干干净净时，启动前这一段也要空转好几秒，单核上还和启动抢 CPU）。
 # 判断一律从严，有一点拿不准就照旧走完整流程：
 #  - $W 里只有完整停止以后本来就留着的东西（STALE_KEEP，下面的完整流程不碰它们）和这次启动自己的锁 starting；

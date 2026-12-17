@@ -690,7 +690,16 @@ cmd_listen() {
             # 这里以前内联着旧流程：先 stop.sh（卸载 loop 系统盘）再 mv data/media，PW5 / KT5 / KT6 上 Android 里的书会被一起删掉。
             if [ -f "$VD/boot/uninstall.sh" ]; then
                 if cp -f "$VD/boot/uninstall.sh" /tmp/vd-uninstall.sh && chmod 755 /tmp/vd-uninstall.sh; then
-                    ( cd / && setsid sh /tmp/vd-uninstall.sh ) </dev/null >/dev/null 2>&1 3>&- &
+                    # “uninstall purge”（面板选“全部删除”）= 书库卸载入口的 VD_PURGE=1：微信读书的数据也删，不留 backup/media-keep
+                    _un_purge=0; [ "$a" = purge ] && _un_purge=1
+                    t "uninstall: requested from the panel (purge=$_un_purge)"
+                    # 两次 fork：卸载脚本归 init 收养，不再是命令监听的子进程（它一开头要停掉 veradroid.sh 及其子进程，
+                    # 以前就在监听进程底下原地 exec，会连自己一起停掉）；老固件没有 setsid 时不用它（以前直接失败，界面却说“正在卸载”）
+                    if command -v setsid >/dev/null 2>&1; then
+                        ( ( cd / && VD_PURGE=$_un_purge exec setsid sh /tmp/vd-uninstall.sh ) & ) </dev/null >/dev/null 2>&1 3>&-
+                    else
+                        ( ( cd / && trap '' HUP && VD_PURGE=$_un_purge exec sh /tmp/vd-uninstall.sh ) & ) </dev/null >/dev/null 2>&1 3>&-
+                    fi
                 else
                     t "uninstall: failed to copy uninstall.sh"
                 fi

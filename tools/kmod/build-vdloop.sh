@@ -1,5 +1,5 @@
 #!/bin/sh
-# build-vdloop.sh <repo-host-dir> <out-dir>: vdloop.ko (tools/kmod/vdloop) for every kernel module set Mini ships (on the build host).
+# build-vdloop.sh <repo-host-dir> <out-dir>: vdloop.ko (tools/kmod/vdloop) for every kernel module set Mini ships (runs ON the build host).
 #
 #   3.0.35   one build per vermagic/config family: PW3 config (Amazon 3.0.35 tree as prepared for binder, PREEMPT) ->
 #            extra/3.0.35-lab126/vdloop.ko for the generic set (offline package $VD/kmod/3.0.35-lab126, no uname-v);
@@ -23,7 +23,7 @@ SRC=$B/src; mkdir -p $SRC; cp "$HERE/vdloop/vdloop.c" "$HERE/vdloop/Makefile" $S
 build() { # tree name
     o=$B/out/$2; rm -rf $o; mkdir -p $o; cp $SRC/vdloop.c $SRC/Makefile $o/; chmod -R a+rwX $o
     lv=; case "$1" in *imx41*|*gap41*) grep -q '^CONFIG_LOCALVERSION="-lab126"' $1/.config || lv=LOCALVERSION=-lab126 ;; esac
-    docker run --rm --cpus=2 --memory=3g -v "$AOSP_WORK":"$AOSP_WORK" -v $WORK/aosp:$WORK/aosp \
+    docker run --rm --cpus=2 --memory=3g -v $AOSP_WORK:$AOSP_WORK -v $WORK/aosp:$WORK/aosp \
         -v $B:$B -w $1 vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make $lv M=$o modules > $o/build.log 2>&1; r=\$?; chmod -R a+rwX $o; exit \$r" \
         || { tail -20 $o/build.log; echo "build $2 failed" >&2; return 1; }
     ${TC}nm -u $o/vdloop.ko | grep -q __aeabi_uldivmod && { echo "$2: 64-bit division" >&2; return 1; }

@@ -234,7 +234,9 @@ wa_do() { # 编号 uid 动词 参数 数据
     wifipsk)  { type wifi_psk_put >/dev/null 2>&1 && wifi_psk_put "$arg" "$data" || echo "error=unknown"; } | wa_put "$n" "$u" ;;   # 新 Wi-Fi 的密码（cmd.sh wifi_connect）
     # Root-level commands only VeraHome may start (the FIFO verbs are refused unless they carry CMD_TOK, cmd.sh)
     install)  wa_install "$n" "$data" ;;
-    uninstall|fullupdate|diag-upload|feedback) wa_trusted "$verb" ;;
+    fullupdate|diag-upload|feedback) wa_trusted "$verb" ;;
+    # 面板“卸载 VeraDroid Mini”（MiniUninstall.java）：参数空 = 保留微信读书的书和账号，purge = 全部删除（uninstall.sh VD_PURGE=1）
+    uninstall) case "$arg" in '') wa_trusted uninstall ;; purge) wa_trusted uninstall purge ;; *) wa_log "wa: bad uninstall mode '$arg'" ;; esac ;;
     fifo)     wa_fifo "$data" ;;
     # 书和媒体放在 Kindle 空间（media.sh）：开关会在下次启动时搬用户的文件，只认 VeraHome 来的请求（FIFO 谁都能写），info 也走这里
     media)    wa_trusted media "$arg" ;;

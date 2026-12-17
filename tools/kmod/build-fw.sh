@@ -1,5 +1,5 @@
 #!/bin/sh
-# One 4.1.15 Kindle firmware -> binder.ko + uinput.ko, end to end, no device needed (on the build host).
+# One 4.1.15 Kindle firmware -> binder.ko + uinput.ko, end to end, no device needed (runs ON the build host).
 #
 #   build-fw.sh <name> <fwscan-dir> <src-path>
 #

@@ -13,6 +13,34 @@ input_sysname() {   # $1 = 设备名；打印它的 eventN
 input_find_accel() {
     awk '/^N: Name=/ { n=tolower($0) } /^H: Handlers=/ { if (n !~ /(touch|tablet|pen|button|key|gesture_tap|veradroid|power|hall|gpio|volume)/) { dev=""; for (i=1;i<=NF;i++) if (match($i,/event[0-9]+$/)) { dev="/dev/input/" substr($i,RSTART); break } if (dev != "") { if (!pref && n ~ /(bma_interrupt|orientation)/) pref=dev; else if (!fb && n ~ /(bma2x2|kx132|accel|accelerometer|lis2d|mc34|kxtj|kxcj|stk8|lsm6|bmi160|mma8)/) fb=dev } } } END { if (pref) print pref; else if (fb) print fb }' /proc/bus/input/devices 2>/dev/null
 }
+# 手写笔（KS3 / Scribe 的 Wacom / EMR 笔）：找到就绑进容器（container.sh 的 event4），微信读书里也能用笔点、划（#286）。
+input_find_stylus() {
+    _st=$(awk '
+        /^N: Name=/ { n=tolower($0) }
+        /^H: Handlers=/ {
+            if (n ~ /(wacom|emr|stylus|digitizer)/ && n !~ /(kindle-input-pt|veradroid|goodix-ts|focaltech|fts_ts|elan|cyttsp)/) {
+                for (i=1; i<=NF; i++) if (match($i, /event[0-9]+$/)) { print "/dev/input/" substr($i, RSTART); exit }
+            }
+        }
+    ' /proc/bus/input/devices 2>/dev/null)
+    [ -n "$_st" ] && { echo "$_st"; return 0; }
+    _bpl=32; case "$(uname -m 2>/dev/null)" in *64*) _bpl=64 ;; esac
+    _widx=$((320 / _bpl))
+    for _d in /sys/class/input/input*; do
+        [ -r "$_d/capabilities/key" ] && [ -r "$_d/capabilities/abs" ] || continue
+        _nm=$(cat "$_d/name" 2>/dev/null)
+        case "$(echo "$_nm" | tr 'A-Z' 'a-z')" in
+            *kindle-input-pt*|*veradroid*|*goodix-ts*|*focaltech*|*fts_ts*|*elan*|*cyttsp*) continue ;;
+        esac
+        _ev=$(ls "$_d" 2>/dev/null | grep '^event' | head -n 1)
+        [ -n "$_ev" ] || continue
+        [ "/dev/input/$_ev" = "$REAL" ] && continue
+        awk -v widx="$_widx" '{ if (NF > widx && $(NF - widx) ~ /[13579bdfBDF]$/) exit 0; exit 1 }' "$_d/capabilities/key" 2>/dev/null || continue
+        awk '{ if (NF > 0 && $NF ~ /[37bfBF]$/) exit 0; exit 1 }' "$_d/capabilities/abs" 2>/dev/null || continue
+        echo "/dev/input/$_ev"
+        return 0
+    done
+}
 input_start() { input_touch_start || return 1; bt_start; return 0; }
 input_touch_start() {
     # Firmware 5.19.5 renamed some PW6 touch nodes. Match common FocalTech/Elan/
@@ -23,6 +51,14 @@ input_touch_start() {
     fi
     [ -n "$REAL" ] || { t "input: no touch screen"; return 1; }
     t "input: real touch=$REAL"
+    KFB_STYLUS=$(input_find_stylus)
+    if [ -n "$KFB_STYLUS" ] && [ -c "$KFB_STYLUS" ]; then
+        chmod 666 "$KFB_STYLUS" 2>/dev/null
+        t "input: stylus=$KFB_STYLUS"
+    else
+        KFB_STYLUS=
+    fi
+    export KFB_STYLUS
     [ -x "$VD/bin/veradroid-input" ] || { t "input: veradroid-input missing, passing the raw touch screen through"; return 0; }
     # 多点触摸协议（按设备的 ABS 能力位：ABS_MT_SLOT = 47，ABS_MT_POSITION_X = 53）：
     #   B（有 slot）→ 走 veradroid-input（手势）；A（有 MT 坐标、没有 slot，入门款 2019 的 cyttsp5 按亚马逊 defconfig 编的是

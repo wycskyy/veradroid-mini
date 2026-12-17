@@ -109,7 +109,7 @@ settings_defaults() {
     KFB_HZ=60              # KFB_HWC=1 时的界面帧率 12 / 15 / 20 / 30 / 60（默认 60：触摸到出帧少等 ~17ms，空闲0唤醒）。重启 Android 生效
     KFB_PWRDOWN=1000       # EPDC PMIC 掉电延迟（毫秒）：连翻/菜单期间保持供电省去 30-60ms 唤醒，静止 1s 后断电（0 续航损耗）
     KFB_DIM=20             # 对话框背后的遮罩压暗百分之几（0-100，hwcomposer 画；off = 交给 GLES）。重启 Android 生效
-    KFB_ONEPAGE=0          # framework 项目：1 = 系统合成（KFB_HWC=1）时共享缓冲只用一页；512 MB 及以下机型由 lowmem_ram 自动开，1 GB 机型默认 0 避免弹窗双倍重绘
+    KFB_ONEPAGE=0          # framework 项目：1 = 系统合成（KFB_HWC=1 且 hwcomposer.kindle 真的装着）时共享缓冲只用一页；512 MB 及以下机型由 lowmem_ram 自动开，1 GB 机型默认 0 避免弹窗双倍重绘。没有 hwc 时不生效（三角花屏，见 container.sh hwc_prepare）
     KFB_RGB565=0           # framework 项目：1 = 不透明的应用窗口用 RGB565 缓冲；512 MB 及以下机型由 lowmem_ram 自动开，1 GB 机型默认 0 保持文字灰阶细腻与省 CPU
     KFB_Y8=1               # 非彩屏 Y8 (1B/px) 灰度直通：HWC 直接 NEON 写入 /dev/kfb/fb.y8，显示桥零转换 NEON 比对，省 75% 共享显存与带宽；0 = 回退原路径
     KFB_FASTIO=1           # fsync 策略（libvdshim.so 探测 /dev/kfb/fastio）：1 = 折中（默认）：只对缓存/临时/日志/dex 输出等可丢文件跳过 fsync，数据库（sqlite/leveldb）、系统与包状态、设置、书和进度文件仍真 fsync；2 = 全部 no-op（旧行为，最快，强制重启/断电可能丢最近约 60 秒数据或损坏数据库）；0 = 全部透传真实 fsync
@@ -565,6 +565,8 @@ settings_apply() {
     single_app_shortcut_sync
     # 实体翻页键发成什么键（memory.sh）：改了就重写键位表，让 Android 重新打开这个设备（立即生效）
     { [ "$PAGE_KEYS_MAP" != "$pk_before" ] || [ "${PAGE_KEYS_SWAP:-0}" != "$pks_before" ]; } && type page_keys_apply >/dev/null 2>&1 && page_keys_apply
+    # 面板里的“翻页键：对调”也管蓝牙翻页器（#371：Mini 没有蓝牙翻页器自己的方向开关，方向和 Kindle 原系统相反时没处改）
+    [ "${PAGE_KEYS_SWAP:-0}" != "$pks_before" ] && type bt_cmd >/dev/null 2>&1 && bt_cmd swap "${PAGE_KEYS_SWAP:-0}"
     # ANIM 必须先于 SET：显示桥收到 SET 会立刻重绘，若 ANIM 在后面，这次重绘仍用旧步数，
     # 下一条 P/D 又可能先碰到旧缓冲，导致“设置里选了 6 步，日志还是 12”。
     epd_send ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN
@@ -599,12 +601,13 @@ dns_apply() {
         google)         d1=8.8.8.8; d2=8.8.4.4 ;;
         *)              d1=10.168.77.3; d2= ;;
     esac
-    # hostnet（chroot，共用 Kindle 网络）没有 slirp，10.168.77.3 不存在：auto 时用写给系统的那份 DNS（ANDROID_DNS + Kindle 的）
+    # hostnet（chroot，共用 Kindle 网络）没有 slirp，10.168.77.3 不存在：auto 时用写给系统的那份 DNS（Kindle 的在前 + ANDROID_DNS）
     case "$DNS_MODE" in
         aliyun|ali|tencent|dnspod|google) ;;
         *)
             if [ -s $X/hostnet ]; then
-                d1=$(sed -n "s/^dns=//p" $X/hostnet | sed -n 1p); d2=$(sed -n "s/^dns=//p" $X/hostnet | sed -n 2p)
+                # 最多给四个（netd 的上限）：只给前两个时 Kindle 自己的 DNS 会被挤掉（#245）
+                d1=$(sed -n "s/^dns=//p" $X/hostnet | sed -n 1p); d2=$(sed -n "s/^dns=//p" $X/hostnet | sed -n '2,4p' | tr '\n' ' ')
                 [ -n "$d1" ] || return 0
             fi ;;
     esac

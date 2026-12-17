@@ -25,6 +25,19 @@ MINI_IMG_MB=${MINI_IMG_MB:-auto}
 MINI_BASE_URL=${MINI_BASE_URL:-https://veradroid.wenjin.jp/bundles}
 MINI_MANIFEST_URL=${MINI_MANIFEST_URL:-https://veradroid.wenjin.jp/static/bootstrap-mini.json}
 SCRIPT_DIR=${MINI_SCRIPT_DIR:-$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo /mnt/us/documents)}
+# 第 9 步会删掉 documents 里的安装入口（也就是正在跑的这个文件）。sh 是边读边执行的：文件被删、空间被新文件复用后，
+# 后半段会读到别的内容（模拟器实测 12-11：“line 1157: syntax error: unterminated quoted string”，装好了却报失败）。
+# 先把自己拷到内存里的 /tmp 再从那儿跑。
+if [ -z "${MINI_SELF_COPY:-}" ] && [ -f "$0" ]; then
+    # 按脚本所在的实际目录判断（以前看 $0：在 documents 里用相对路径 sh VeraDroid-Mini-Install.sh 运行时认不出来）
+    case "$SCRIPT_DIR/" in
+    /mnt/us/*|/mnt/base-us/*|*/documents/*)
+        _self=/tmp/vd-mini-install.$$.sh
+        if cp "$0" "$_self" 2>/dev/null; then
+            MINI_SELF_COPY=1 MINI_SCRIPT_DIR=$SCRIPT_DIR exec sh "$_self" "$@"
+        fi ;;
+    esac
+fi
 
 mkdir -p "$VD/logs" "$VD/state" "$VD/tmp" 2>/dev/null || true
 LOG="$VD/logs/install.log"
@@ -43,7 +56,17 @@ mini_restore_screensaver() {
     rm -f "$KEEPAWAKE_F" 2>/dev/null || true
 }
 mini_cleanup() {
+    _mc_rc=$?
+    # 中途出错退出（set -eu 下任何一条命令失败）：以前只剩半截日志、屏幕上什么都没有（GitHub #65）。
+    # die() 自己已经说过原因的不再重复；别的失败说出最后一步在做什么、日志在哪
+    if [ "$_mc_rc" != 0 ] && [ "${MINI_DIED:-0}" != 1 ]; then
+        echo "[install] FAILED rc=$_mc_rc during: ${_say_last:-start}"
+        say "VeraDroid Mini 安装中断（${_say_last:-开始阶段}）。日志：veradroid-mini/logs/install.log，可以重新点一次安装" \
+            "VeraDroid Mini install stopped (rc=$_mc_rc) at: ${_say_last:-start}. See install.log" 2>/dev/null || true
+        sleep 6 2>/dev/null || true
+    fi
     [ "${_own_lock:-0}" = 1 ] && rm -rf "$INSTALL_LOCK" 2>/dev/null || true
+    case "$0" in /tmp/vd-mini-install.*.sh) rm -f "$0" 2>/dev/null || true ;; esac
     [ -n "$STAGE" ] && rm -rf "$STAGE" 2>/dev/null || true
     if command -v mini_umount_sys >/dev/null 2>&1; then
         mini_umount_sys 2>/dev/null || true
@@ -74,6 +97,7 @@ say() {
     # 屏幕上的英文进度越拼越长（2026-12-08 模拟器：“... 0.0 MB (18 KB/s, 4x, 4s) 77.1 MB (19733 ...”）
     _say_msg=$1
     _say_en=${2:-$1}
+    _say_last=$1
     _say_px=${3:-26}
     echo "[install] $_say_msg"
     if [ -n "$FBINK_BIN" ] && [ -x "$FBINK_BIN" ] && [ -n "$FONT_BIN" ]; then
@@ -95,6 +119,7 @@ say() {
 }
 
 die() {
+    MINI_DIED=1
     say "VeraDroid Mini 安装失败：$1" "VeraDroid Mini install failed: ${2:-$1}"
     sleep 8
     exit 1
@@ -151,7 +176,7 @@ fi
 mini_detect_model() {
     [ -n "${MINI_MODEL:-}" ] && { echo "$MINI_MODEL"; return 0; }
     _md=
-    _dt=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
+    _dt=; [ -r /proc/device-tree/compatible ] && _dt=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)   # 3.0 内核没有 device-tree（#65：日志首行噪音）
     _res=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
     _sn3=$(cut -c4-6 /proc/usid 2>/dev/null || true)
     [ -n "$_sn3" ] || _sn3=$(idme -g serial 2>/dev/null | cut -c4-6 || true)
@@ -280,7 +305,11 @@ echo "[install] MemTotal=${_pre_ram_kb}kB /mnt/base-us free=${_pre_free_mb}MB"
 # 门槛要和第 5 步建镜像时的检查一致（镜像 1280 MB + 350 = 1630 MB），没有本地离线包时再加上要下载的安装包（约 160 MB）。
 # 以前这里只要 1500 MB：剩 1500–1800 MB 的用户先下完 150 多 MB 的包，到第 5 步才报“需要 1630 MB”，下好的包还占着空间
 # （2026-12-08 模拟器实测 pw3 / pw5）。
+# 2GB 版 PW2 / 4GB 版 KT4 这类小分区（GitHub #65 实测：用户分区 1352 MiB，清理后剩 1069 MB）：不够 1630 MB 时第 5 步按剩余空间
+# 动态定盘（最小 640 MB，之后系统盘按需自动扩），这里只要求“最小镜像 + 余量”。
 _pre_need_mb=1630
+MINI_IMG_MIN=${MINI_IMG_MIN:-640}
+if [ "${MINI_IMG_MB}" = auto ] && [ "${_pre_free_mb:-0}" -lt 1630 ] 2>/dev/null; then _pre_need_mb=$((MINI_IMG_MIN + 120)); fi
 _pre_local=0
 for _pb in "$SCRIPT_DIR"/veradroid-mini-*.tar.gz /mnt/us/documents/veradroid-mini-*.tar.gz /mnt/us/veradroid-mini-*.tar.gz "$VD/tmp"/veradroid-mini-*.tar.gz; do
     [ -s "$_pb" ] && { _pre_local=1; break; }
@@ -328,9 +357,35 @@ if [ -z "$BUNDLE" ]; then
     done
 fi
 
+# 离线包可能是很久以前留下的旧版（12-13 群反馈：KUAL「安装 / 更新」每次都从最早的 0.2.x 重装）。
+# 能联网并且官网的 build 比离线包新时，不用它，改为在线下载；在线下载失败再回退到它。没网 / 读不出版本照旧用离线包。
+_ver_lt() { # a b：a < b 时返回 0
+    [ "$1" = "$2" ] && return 1
+    _vl=$(printf '%s\n%s\n' "$1" "$2" | awk -F. '{ k=""; for (i=1;i<=6;i++) k=k sprintf("%06d", $i+0); print k }' | sort | head -n 1)
+    _va=$(printf '%s\n' "$1" | awk -F. '{ k=""; for (i=1;i<=6;i++) k=k sprintf("%06d", $i+0); print k }')
+    [ "$_vl" = "$_va" ]
+}
+_STALE_OFFLINE=""
+if [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] && [ -z "${MINI_BUNDLE:-}" ] && [ "${MINI_USE_OFFLINE:-0}" != 1 ]; then
+    _rj=$(curl -4 -fsSL --connect-timeout 8 --max-time 15 "${MINI_LATEST_URL:-https://veradroid.wenjin.jp/static/mini-latest.json}" 2>/dev/null \
+          || curl -4 -fsSL --connect-timeout 8 --max-time 15 https://dl.wenjin.jp/static/mini-latest.json 2>/dev/null || true)
+    _rb=$(printf '%s\n' "$_rj" | sed -n 's/.*"build"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' | head -n 1)
+    if [ -n "$_rb" ]; then
+        say "正在检查 Kindle 里的离线安装包是不是最新版..." "Checking the offline bundle version..."
+        _lb=$(tar -xzOf "$BUNDLE" veradroid-mini/build 2>/dev/null | tr -cd '0-9.' | head -c 32)
+        echo "[install] offline bundle $BUNDLE build=${_lb:-unknown}, online build=$_rb"
+        if [ -n "$_lb" ] && _ver_lt "$_lb" "$_rb"; then
+            say "离线安装包是旧版 $_lb，官网最新是 $_rb：改为在线下载最新版（下载失败再用离线包）" \
+                "Offline bundle is old ($_lb < $_rb): downloading the latest instead"
+            _STALE_OFFLINE=$BUNDLE
+            BUNDLE=""
+        fi
+    fi
+fi
+
 # Always honor any user-placed offline bundle immediately (never discard it for an online download,
 # and clean up any leftover .part from a previously aborted online install).
-OFFLINE_FALLBACK=""
+OFFLINE_FALLBACK="$_STALE_OFFLINE"
 if [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ]; then
     echo "[install] prioritizing local offline bundle: $BUNDLE"
     rm -f "$VD/tmp"/veradroid-mini-*.part "$VD/tmp"/veradroid-mini-*.tar.gz 2>/dev/null || true
@@ -725,8 +780,15 @@ if [ "$MINI_IMG_MB" = "auto" ]; then
         MINI_IMG_MB=1792
     elif [ "$_free_mb" -ge 2300 ]; then
         MINI_IMG_MB=1536
-    else
+    elif [ "$_free_mb" -ge 1630 ]; then
         MINI_IMG_MB=1280
+    else
+        # 小分区（#65）：剩余 - 260 MB，8 MB 对齐，限制在 [MINI_IMG_MIN, 1280]；系统盘之后由 sysgrow 按需扩（实测 808 -> 948 MB）
+        MINI_IMG_MB=$(( (_free_mb - 260) / 8 * 8 ))
+        [ "$MINI_IMG_MB" -gt 1280 ] && MINI_IMG_MB=1280
+        [ "$MINI_IMG_MB" -lt "${MINI_IMG_MIN:-640}" ] && MINI_IMG_MB=${MINI_IMG_MIN:-640}
+        MINI_IMG_SMALL=1
+        echo "[install] small partition: ${_free_mb} MB free -> ${MINI_IMG_MB} MB system image"
     fi
 fi
 if [ -f "$SYSTEM_IMG" ]; then
@@ -757,6 +819,8 @@ if [ -f "$SYSTEM_IMG" ]; then
 else
     _need_mb=$((MINI_IMG_MB + 350))
     [ "$_need_mb" -lt 1450 ] && _need_mb=1450
+    # 动态定盘的小分区：镜像本身就是按剩余空间算的，只留 120 MB 余量（以前固定抬到 1450 MB，2GB 版 PW2 永远过不去，#65）
+    [ "${MINI_IMG_SMALL:-0}" = 1 ] && _need_mb=$((MINI_IMG_MB + 120))
     _need_kb=$((_need_mb * 1024))
     if [ "${_free_kb:-0}" -lt "$_need_kb" ]; then
         die "Kindle 存储空间不足（需要 ${_need_mb} MB，剩余 $(( ${_free_kb:-0} / 1024 )) MB）" \
@@ -927,7 +991,6 @@ if [ -n "$SQSH_ENTRY" ]; then
         || die "写入 system.sqsh 失败" "Failed to extract system.sqsh"
     chmod 644 "$SYS/system.sqsh.new" 2>/dev/null || true
     mv -f "$SYS/system.sqsh.new" "$SYS/system.sqsh"
-    rm -f "$SYS/apks/MiniStub.apk" 2>/dev/null || true
 else
     say "正在解压 Micro-AOSP 系统镜像（约 1-2 分钟）..." "Extracting Micro-AOSP rootfs (1-2 min)..."
     rm -f "$SYS/system.sqsh" 2>/dev/null || true
@@ -943,6 +1006,41 @@ rm -rf "$SYS/rootfs.old"
 [ -d "$SYS/rootfs" ] && mv "$SYS/rootfs" "$SYS/rootfs.old"
 mv "$SYS/rootfs.new" "$SYS/rootfs"
 rm -rf "$SYS/rootfs.old"
+
+# 面板 MiniStub：离线包 rootfs / system.sqsh 里自带的是做镜像那天的旧版（12-07 的没有“阅读时显示时间电量”等），
+# 新版只靠在线更新放进来。以前重装（KUAL / 安装器）以后面板就退回旧版，在线更新又因为版本号已是最新不再补（#197、群 #638 #672）。
+# 现在按线上清单下载当前 MiniStub，校验后放到在线更新会放的位置：只读镜像 -> $SYS/apks（开机时绑定覆盖），否则 rootfs 的 priv-app。
+# 下不到（离线安装）就保持原样：只读镜像模式下原来 $SYS/apks 里那份来自在线更新，不比镜像里的旧，不再删
+mini_install_ministub() {
+    _ms_json="$VD/tmp/mini-latest.$$.json"
+    mkdir -p "$VD/tmp" 2>/dev/null || true
+    command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 || { echo "[install] MiniStub: no curl/sha256sum, skipped"; return 0; }
+    _ms_lu=${MINI_LATEST_URL:-https://veradroid.wenjin.jp/static/mini-latest.json}
+    if ! { curl -4 --http1.1 -fsSL --connect-timeout 10 --max-time 20 "$_ms_lu" -o "$_ms_json" 2>/dev/null \
+           || curl -4 -fsSL -k --connect-timeout 10 --max-time 20 "$_ms_lu" -o "$_ms_json" 2>/dev/null; }; then
+        rm -f "$_ms_json"; echo "[install] MiniStub: mini-latest.json not reachable, keeping what is there"; return 0
+    fi
+    _ms_url=$(sed -n 's/.*"ministub_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_ms_json" | head -n 1)
+    _ms_sha=$(sed -n 's/.*"ministub_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$_ms_json" | head -n 1)
+    rm -f "$_ms_json"
+    case "$_ms_url" in https://*) ;; *) echo "[install] MiniStub: no url in mini-latest.json"; return 0 ;; esac
+    [ -n "$_ms_sha" ] || { echo "[install] MiniStub: no sha256 in mini-latest.json"; return 0; }
+    if [ -f "$SYS/system.sqsh" ]; then _ms_dir="$SYS/apks"; else _ms_dir="$SYS/rootfs/system/priv-app/MiniStub"; fi
+    mkdir -p "$_ms_dir" 2>/dev/null || true
+    _ms_part="$_ms_dir/MiniStub.apk.part"; rm -f "$_ms_part"
+    if { curl -4 --http1.1 -fsSL --connect-timeout 10 --max-time 60 "$_ms_url" -o "$_ms_part" 2>/dev/null \
+         || curl -4 -fsSL -k --connect-timeout 10 --max-time 60 "$_ms_url" -o "$_ms_part" 2>/dev/null; } &&
+       [ "$(sha256sum "$_ms_part" 2>/dev/null | awk '{print $1}')" = "$_ms_sha" ]; then
+        chmod 644 "$_ms_part" 2>/dev/null || true
+        mv -f "$_ms_part" "$_ms_dir/MiniStub.apk" && chown 0:0 "$_ms_dir/MiniStub.apk" 2>/dev/null
+        echo "[install] MiniStub.apk -> $_ms_dir ($(printf %s "$_ms_sha" | cut -c1-8))"
+    else
+        rm -f "$_ms_part" 2>/dev/null
+        echo "[install] WARN: MiniStub download/verify failed, keeping what is there"
+    fi
+    return 0
+}
+mini_install_ministub || true
 
 # Prepare Android data, installd profile, & cache dirs (preserve existing $SYS/data across upgrades)
 mkdir -p "$SYS/data/media/0" "$SYS/data/local/tmp" \

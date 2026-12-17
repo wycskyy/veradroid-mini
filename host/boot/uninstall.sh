@@ -111,7 +111,18 @@ cd /                                   # 自己的工作目录也不能在 $SYS 
 # The pid files live on the user partition and survive a reboot: the pid may now belong to any process (a Kindle daemon),
 # so only kill what is still an installer / auto-updater.
 vd_pid() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null && tr '\0' ' ' < /proc/$1/cmdline 2>/dev/null | grep -q -e bootstrap -e auto-update -e VeraDroid -e veradroid; }
-kill_tree() { for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
+# 自己和自己的祖先不杀：从面板 / 设置卸载时，本脚本是命令监听（veradroid.sh 的子 shell）起的，
+# BusyBox 的 pgrep -P 不排除祖先，递归会走到监听进程和本脚本自己，`kill $$` 把卸载自己停掉（2026-12-17 审查）
+UN_ANC=" "; _ua=$$
+while [ -n "$_ua" ] && [ "$_ua" -gt 1 ] 2>/dev/null; do
+    UN_ANC="$UN_ANC$_ua "
+    _ua=$(sed 's/.*) //' /proc/$_ua/stat 2>/dev/null | awk '{print $2}')
+done
+kill_tree() {
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    case "$UN_ANC" in *" $1 "*) return 0 ;; esac
+    kill "$1" 2>/dev/null
+}
 ap=$(cat $W/autoupdate.pid 2>/dev/null); [ -n "$ap" ] || ap=$(cat /mnt/base-us/veradroid-mini/state/autoupdate.lock/pid 2>/dev/null); [ -n "$ap" ] || ap=$(cat /mnt/base-us/veradroid-mini-autoupdate.lock/pid 2>/dev/null)   # root-legacy: 更新前起的老自动更新
 if [ "$ap" != "$$" ] && vd_pid "$ap"; then kill_tree "$ap"; t "uninstall: 已停止自动更新（pid $ap）"; fi
 ip=$(cat /mnt/base-us/veradroid-mini/state/install.lock/pid 2>/dev/null); vd_pid "$ip" || ip=$(cat /mnt/base-us/veradroid-mini-install.lock/pid 2>/dev/null)   # root-legacy: 老版本的安装器

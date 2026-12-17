@@ -87,6 +87,8 @@ splash_end() {
         done
     fi
     rm -f $X/ctl/sleep $W/splash.on
+    # 开机（或自动更新后重启）期间没人碰屏幕，Kindle 的空闲计时一直在走，开完机马上就息屏（#251）：开机画面结束时续一次
+    vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1 &
     epd_send FULL
 }
 

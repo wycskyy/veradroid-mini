@@ -5,10 +5,16 @@
 NET=10.168.77
 SLIRP=$VD/bin/slirp4netns
 
+# 给安卓的上游 DNS：Kindle 自己现在用的（Wi-Fi 下发的，只要 IPv4、不要回环）在前，ANDROID_DNS（公共 DNS）在后兜底，去重。
+# 以前公共 DNS 在前：slirp 只用第一个，hostnet 也只取前两个，校园网 / 公司网拦外部 DNS 时 Kindle 能上网、安卓里的应用
+# 却解析不了域名（#245 KPW3：“Kindle 已联网，微信读书联网失败”，DNS 只剩 223.5.5.5 / 223.6.6.6）。
+dns_upstream() {
+    { sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/\1/p' "$(readlink -f /etc/resolv.conf)" 2>/dev/null | grep -v '^127\.'
+      for d in $ANDROID_DNS; do echo "$d"; done; } | awk 'NF && !seen[$1]++'
+}
 net_setup() {
-    # DNS：ANDROID_DNS 在前，Kindle 当前的在后。只在 slirp 自己的 mount 命名空间里 bind，不动 Kindle 的 /etc
-    { for d in $ANDROID_DNS; do echo "nameserver $d"; done
-      grep '^nameserver' "$(readlink -f /etc/resolv.conf)" 2>/dev/null; } > $W/resolv.conf
+    # DNS：Kindle 当前的在前，ANDROID_DNS 在后（dns_upstream）。只在 slirp 自己的 mount 命名空间里 bind，不动 Kindle 的 /etc
+    dns_upstream | sed 's/^/nameserver /' > $W/resolv.conf
     # Wi-Fi 省电模式保持开着（电池优先）：仅在 WIFI_PS=off 或传书/下载（wifi_ps_tick）时关闭，避免离线/轻度阅读白耗电
     [ "${WIFI_PS:-auto}" = off ] && wifi_ps_off
     # Issue #7: chroot/hostnet devices must have $X/hostnet ready BEFORE container_start so VdHostNet never races net_start
@@ -92,9 +98,7 @@ hostnet_write() {
         echo "iface=$dev"
         [ -n "$addr" ] && echo "addr=$addr"
         [ -n "$gw" ] && echo "gw=$gw"
-        for d in $ANDROID_DNS; do echo "dns=$d"; done
-        # 只要 IPv4：以前的 [0-9.]* 把 IPv6 的 "240c::6666" 截成了 "240"（用户诊断 的 dns=240）
-        sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/dns=\1/p' "$(readlink -f /etc/resolv.conf)" 2>/dev/null
+        dns_upstream | sed 's/^/dns=/'
     } > $X/hostnet
     chmod 644 $X/hostnet
     t "net: host network for android: $(tr '\n' ' ' < $X/hostnet)"
@@ -175,8 +179,7 @@ net_probe() { # 从 Android 里面：解析 + TCP 连 80。通了返回 0（$NP_
 }
 net_slirp_dns() { # slirp 的上游 DNS 换成 Kindle 现在的（同一个文件原地改写：bind 挂载认 inode，libslirp 看到修改时间变了就重读）
     [ -f $W/resolv.conf ] || return 0
-    { for d in $ANDROID_DNS; do echo "nameserver $d"; done
-      grep '^nameserver' "$(readlink -f /etc/resolv.conf)" 2>/dev/null; } > $W/resolv.new
+    dns_upstream | sed 's/^/nameserver /' > $W/resolv.new
     cmp -s $W/resolv.new $W/resolv.conf || { cat $W/resolv.new > $W/resolv.conf; t "net: slirp dns now $(awk '{printf "%s ", $2}' $W/resolv.conf)"; }
     rm -f $W/resolv.new
 }

@@ -53,13 +53,29 @@ saver_try_weread_cover() {
     _wc_pid=
     [ -r "$W/pid" ] && read -r _wc_pid < "$W/pid" 2>/dev/null
     [ -n "$_wc_pid" ] && [ -d "/proc/$_wc_pid/root/data" ] && _wc_root="/proc/$_wc_pid/root"
-    _wc_out=
-    _wc_rc=0
-    if command -v vd_timeout >/dev/null 2>&1; then
-        _wc_out=$(vd_timeout 4 "$VD/bin/vdminipanel" cover --root "$_wc_root" --fallback-root "$SYS" --fb 2>&1) || _wc_rc=$?
-    else
-        _wc_out=$("$VD/bin/vdminipanel" cover --root "$_wc_root" --fallback-root "$SYS" --fb 2>&1) || _wc_rc=$?
-    fi
+    # 这一轮开机画封面卡住过一次（下面被强制停掉）：这次开机不再用封面，直接用别的屏保。
+    [ -f "$W/wcover.stuck" ] && { t "screensaver: weread cover skipped (it hung earlier this boot)"; return 1; }
+    # 在后台画、最多等 4 秒（#298 / #325 PW3 Mini：封面当屏保时常常醒不过来，电源键没反应、下拉也没用，换自己的图就没事）。
+    # 以前靠 vd_timeout，可老固件的 busybox 没有 timeout 时它就是直接运行，没有上限；画封面一旦卡住，sleep_watch 就停在这里，
+    # 之后的“醒来”事件没人处理，Android 一直冻着、显示桥一直挡着。现在不管有没有 timeout 都按时放手；进程停不掉（卡在内核里）
+    # 也不等它，记下来，这次开机后面都不用封面。
+    _wc_of=$W/wcover.out
+    "$VD/bin/vdminipanel" cover --root "$_wc_root" --fallback-root "$SYS" --fb > "$_wc_of" 2>&1 </dev/null &
+    _wc_p=$!
+    _wc_k=0       # 已经等了多少个 0.1 秒（没有 usleep 时每次 sleep 1 记 10 个）
+    _wc_rc=
+    while kill -0 "$_wc_p" 2>/dev/null; do
+        if [ "$_wc_k" -ge 40 ]; then
+            kill -9 "$_wc_p" 2>/dev/null
+            _wc_rc=124
+            touch "$W/wcover.stuck"
+            t "screensaver: weread cover took longer than 4 s, stopped it (no cover screensaver until the next start)"
+            break
+        fi
+        if usleep 100000 2>/dev/null; then _wc_k=$((_wc_k + 1)); else sleep 1; _wc_k=$((_wc_k + 10)); fi
+    done
+    if [ -z "$_wc_rc" ]; then wait "$_wc_p" 2>/dev/null; _wc_rc=$?; fi
+    _wc_out=$(head -c 300 "$_wc_of" 2>/dev/null | tr '\n' ' ')
     if [ "$_wc_rc" = 0 ]; then
         t "screensaver: drew WeRead book cover ($_wc_out)"
         return 0
@@ -69,7 +85,7 @@ saver_try_weread_cover() {
 }
 # 用户自己放的屏保图（和下面 screensaver_show 扫的目录一样）：有一张就算有
 saver_has_user_img() {
-    for _shu_d in "$VD/screensaver" /mnt/us/veradroid-mini/screensaver "$SYS/data/media/0/Screensaver"; do
+    for _shu_d in "$VD/screensaver" /mnt/us/veradroid-mini/screensaver /mnt/us/screensaver /mnt/us/linkss/screensavers "$SYS/data/media/0/Screensaver"; do
         [ -d "$_shu_d" ] || continue
         for _shu_f in "$_shu_d"/*; do
             [ -f "$_shu_f" ] || continue
@@ -107,6 +123,13 @@ screensaver_show() {
         if [ -d /mnt/us/veradroid-mini/screensaver ] && ! [ /mnt/us/veradroid-mini/screensaver -ef "$VD/screensaver" ] 2>/dev/null; then
             _ss_dirs="$_ss_dirs /mnt/us/veradroid-mini/screensaver"
         fi
+        # 用户常放屏保图的别的文件夹（Kindle 盘根目录的 screensaver、linkss 的 screensavers）也读（#316 PW4 Mini 0.4.77：
+        # “无论怎么解锁都是系统默认壁纸”——图放在了我们不读的地方）。和上面同一个文件夹（不分大小写的盘）不重复加。
+        for _ssx in /mnt/us/screensaver /mnt/us/linkss/screensavers; do
+            [ -d "$_ssx" ] || continue
+            _ssdup=0; for _ssy in $_ss_dirs; do [ "$_ssx" -ef "$_ssy" ] 2>/dev/null && _ssdup=1; done
+            [ "$_ssdup" = 1 ] || _ss_dirs="$_ss_dirs $_ssx"
+        done
         for _ssd in $_ss_dirs "$SYS/data/media/0/Screensaver"; do
             [ -d "$_ssd" ] || continue
             for f in "$_ssd"/*; do
@@ -128,6 +151,7 @@ screensaver_show() {
         fi
     fi
     if [ ! -s "$list" ]; then
+        [ "$smode" = kindle ] || t "screensaver: no own images (looked in ${_ss_dirs:-$VD/screensaver} and Android Screensaver), using Kindle's own"
         # 用户没放图：用 Kindle 自带的屏保图（和原系统休眠时看到的一样）
         # 只要 bg_ss*（成人版的那组）：同一目录里还有儿童模式的 bg_kids_ss* 和一张纯黑的 bg_kcblackbackground.png
         # （PW6 5.19.5 实测），全收进来会轮到儿童图和整屏黑。固件没有 bg_ss* 时才退到这个目录里别的图（仍跳过 kids / 黑底）。
@@ -283,6 +307,23 @@ sleep_fl_save() {
         rm -f "$W/saver.fl" 2>/dev/null || true
     fi
 }
+# 进屏保 3 秒后背光还亮着就关掉（#261 KPW3 Mini 0.4.70：偶尔熄屏后背光还亮）。Kindle 自己的屏保都是关灯的；
+# 醒来时 sleep_fl_restore 看到硬件背光是 0 会把亮度补回去。彩屏（ks3 / ksc）不动。
+sleep_fl_guard() {
+    case "$(cat "$SYS/model" 2>/dev/null)" in ks3|ksc) return 0 ;; esac
+    (
+        sleep 3
+        [ "$(cat "$W/sleep.cur" 2>/dev/null)" = saver ] || exit 0
+        for _bld in /sys/class/backlight/*; do
+            [ -w "$_bld/brightness" ] || continue
+            case "$_bld" in *fp9967*) continue ;; esac
+            _bv=$(cat "$_bld/brightness" 2>/dev/null | tr -dc '0-9')
+            [ -n "$_bv" ] && [ "$_bv" -gt 0 ] 2>/dev/null || continue
+            [ "$(cat "$W/sleep.cur" 2>/dev/null)" = saver ] || exit 0
+            echo 0 > "$_bld/brightness" 2>/dev/null && t "screensaver: frontlight was still on ($(basename "$_bld")=$_bv), turned it off"
+        done
+    ) </dev/null >/dev/null 2>&1 3>&- &
+}
 sleep_fl_restore() {
     case "$(cat "$SYS/model" 2>/dev/null)" in ks3|ksc) return 0 ;; esac
     [ -r "$W/saver.fl" ] || return 0
@@ -303,6 +344,8 @@ sleep_fl_restore() {
             [ "$_bv" -gt 0 ] 2>/dev/null && _hw_on=1
         done
         if [ "${_cfl:-0}" = 0 ] || { [ "$_hw_seen" = 1 ] && [ "$_hw_on" = 0 ]; }; then
+            # 上面几次 lipc 最多要几秒：这期间又锁屏了就别再开灯（#261 KPW3：熄屏后背光还亮着）
+            [ "$(cat "$W/sleep.cur" 2>/dev/null)" = active ] || exit 0
             if [ "$_cfl" = "$_sfl" ]; then
                 vd_timeout 3 lipc-set-prop -i com.lab126.powerd flIntensity 0 >/dev/null 2>&1 || true
                 usleep 100000 2>/dev/null || true
@@ -378,6 +421,7 @@ sleep_apply_body() { # saver | active
         [ "$sa_cur" = saver ] && return 0
         sw0=$(cut -d' ' -f1 /proc/uptime)
         sleep_fl_save
+        sleep_fl_guard
         touch $X/ctl/sleep
         # 设了锁屏密码：冻结前先让桌面把锁屏盖上（显示桥已被 ctl/sleep 挡住，看不到），醒来时第一帧就是锁屏
         type lock_request >/dev/null 2>&1 && lock_request
@@ -472,7 +516,8 @@ sleep_apply_body() { # saver | active
         rm -f $X/ctl/sleep
         # KO2/KO3/OA1/Scribe: Kindle powerd/accel may flip fb0/rotate back to 2 during sleep,
         # causing 180-degree display vs touch inversion on wake. Only reset when = 2 (KPW4/Voyage use 3).
-        if [ -w /sys/class/graphics/fb0/rotate ] && [ "$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')" = "2" ]; then
+        if type fb_rot_fix >/dev/null 2>&1; then fb_rot_fix "screensaver off"
+        elif [ -w /sys/class/graphics/fb0/rotate ] && [ "$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')" = "2" ]; then
             echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null && t "screensaver off: reset fb0/rotate 2 -> 0"
         fi
         if [ -x "$VD/bin/veradroid-epd" ] && ! alive $W/epd.pid; then
@@ -502,12 +547,15 @@ sleep_raw_state() { # powerd 原始状态；超时 / 调用失败时输出 __TIM
     fi
 }
 # KO3 等机型插电进入屏保时 powerd state 可能上报 charging 但 isScreenSaver=1：区分插电屏保 vs 插电亮屏，避免误唤醒
+# $1 = powerd 原始 state（可省）。没有 isScreenSaver 属性的机型（老固件 KO2 / KPW4、KS3）：powerd 明说 active 就信它；
+# 只有含糊的 charging 才按上一次的状态猜（#64 KO2 / #83 KPW4：插着电按电源键一直停在屏保，拔掉线才醒——以前 active 也照“上次是屏保”猜成屏保）
 sleep_charging_state() {
     _scs=$(vd_timeout 3 lipc-get-prop com.lab126.powerd isScreenSaver 2>/dev/null | tr -d ' \r\n')
     case "$_scs" in
         1) echo saver ;;
         0) echo active ;;
-        *) [ "$(cat "$W/sleep.cur" 2>/dev/null)" = saver ] && echo saver || echo active ;;
+        *) case "$1" in active|Active) echo active ;;
+           *) [ "$(cat "$W/sleep.cur" 2>/dev/null)" = saver ] && echo saver || echo active ;; esac ;;
     esac
 }
 sleep_state() { # powerd 现在的状态 -> saver / active（过渡态或读不到时不输出）
@@ -516,7 +564,7 @@ sleep_state() { # powerd 现在的状态 -> saver / active（过渡态或读不�
     case "$(sleep_raw_state)" in
     screenSaver|screenSaverOn|readyToSuspend|suspending|suspended|sleeping|t1|t2|preSuspend|readyForSuspend|deferSuspend|deferredSuspend|deepSleep|hibernating|userShutdown|*[Ss]creen*[Ss]aver*|*[Ss]uspend*|*[Ss]leep*|*[Hh]ibernat*) echo saver ;;
     active|Active)
-        if type bat_charging >/dev/null 2>&1 && bat_charging; then sleep_charging_state; else echo active; fi ;;
+        if type bat_charging >/dev/null 2>&1 && bat_charging; then sleep_charging_state active; else echo active; fi ;;
     charging|Charging) sleep_charging_state ;;
     esac
 }
@@ -528,7 +576,7 @@ sleep_reconcile() {
     case "$sr_raw" in
     active|Active)
         rm -f $W/sleep.powerd_stuck
-        if type bat_charging >/dev/null 2>&1 && bat_charging; then sr_s=$(sleep_charging_state); else sr_s=active; fi ;;
+        if type bat_charging >/dev/null 2>&1 && bat_charging; then sr_s=$(sleep_charging_state active); else sr_s=active; fi ;;
     charging|Charging) rm -f $W/sleep.powerd_stuck; sr_s=$(sleep_charging_state) ;;
     screenSaver|screenSaverOn|*[Ss]creen*[Ss]aver*) rm -f $W/sleep.powerd_stuck; sr_s=saver ;;
     suspended|suspending|sleeping|readyToSuspend|t1|t2|preSuspend|readyForSuspend|deferSuspend|deferredSuspend|deepSleep|hibernating|userShutdown|*[Ss]uspend*|*[Ss]leep*|*[Hh]ibernat*)
@@ -599,7 +647,7 @@ sleep_usb_recent() {
     sw_now; [ $((sw_n - su_t)) -lt ${SLEEP_USB_GRACE_S:-60} ]
 }
 sleep_poll_saver() {
-    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0
+    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_last=; sp_act_t0=
     unset sp_usb_s; sleep_usb_track; sleep_ncpu; sp_ncpu=$sn_n
     while kill -0 "$me" 2>/dev/null && [ -f $W/sleep.pid ]; do
         sp_c=; read -r sp_c < $W/sleep.cur 2>/dev/null
@@ -611,13 +659,21 @@ sleep_poll_saver() {
         [ -f $W/sleep.pid ] || return 1
         sleep_cpu_tick; sp_tick0=$sct_t
         sp_raw=$(sleep_raw_state)
+        # powerd 的原始状态一变就记一笔（#239 KT4：开盖后停在锁屏，日志里这 8 分钟一片空白，分不清 powerd 报的是什么）
+        [ "$sp_raw" != "$sp_last" ] && { sleep_plog "saver poll: powerd=$sp_raw"; sp_last=$sp_raw; }
         case "$sp_raw" in
         active|Active)
             sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
-            if type bat_charging >/dev/null 2>&1 && bat_charging && [ "$(sleep_charging_state)" = saver ]; then
-                :
+            # 插着电、isScreenSaver 还是 1：只有刚插拔过 USB（60 秒内）才可能是插线带出来的 active，这时先等 isScreenSaver 撤掉，
+            # 但最多等 10 秒。插着电按电源键唤醒（线早就插着）就是真醒：马上撤屏保（GitHub mini PR #15：KPW2 插电唤醒要 30–38 秒）
+            if type bat_charging >/dev/null 2>&1 && bat_charging && sleep_usb_recent && [ "$(sleep_charging_state active)" = saver ]; then
+                sw_now; [ -n "$sp_act_t0" ] || sp_act_t0=$sw_n
+                if [ $((sw_n - sp_act_t0)) -ge ${SLEEP_CHG_ACTIVE_S:-10} ]; then
+                    sleep_plog "saver poll: powerd active for $((sw_n - sp_act_t0))s while charging (isScreenSaver=1): waking"
+                    sp_act_t0=; sleep_apply active; return 0
+                fi
             else
-                sleep_apply active
+                sp_act_t0=; sleep_apply active
                 return 0
             fi ;;
         charging|Charging)

@@ -523,6 +523,13 @@ mini_update_run() {
         for _mu_c in "$SYS/apks/MiniStub.apk" "$SYS/rootfs/system/priv-app/MiniStub/MiniStub.apk" "$SYS/system/priv-app/MiniStub/MiniStub.apk"; do
             [ -f "$_mu_c" ] && { _mu_cur_apk=$_mu_c; break; }
         done
+        # 只读镜像模式下 $SYS/apks 里没有新版、镜像又没挂着（安卓没在跑）时一个也找不到，以前就跳过了：
+        # 在用的只能是镜像里自带的旧版（群 #672 KPW4 用 KUAL 升到 0.4.70 后没有“时间电量”开关），也要补
+        if [ -z "$_mu_cur_apk" ] && [ -f "$SYS/system.sqsh" ] && [ ! -f "$SYS/apks/MiniStub.apk" ]; then
+            mkdir -p "$VD/state" 2>/dev/null; : > "$VD/state/mu.stub.$_mu_build" 2>/dev/null
+            type t >/dev/null 2>&1 && t "mini-update: $_mu_build installed but only the image's built-in MiniStub is there, re-applying"
+            _mu_local=
+        fi
         if [ -n "$_mu_cur_apk" ] && command -v sha256sum >/dev/null 2>&1 &&
            [ "$(sha256sum "$_mu_cur_apk" 2>/dev/null | cut -d' ' -f1)" != "$_mu_apk_sha" ]; then
             mkdir -p "$VD/state" 2>/dev/null; : > "$VD/state/mu.stub.$_mu_build" 2>/dev/null

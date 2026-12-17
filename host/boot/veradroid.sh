@@ -22,7 +22,7 @@ esac
 umask 022
 VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 . "$VD/boot/lib/common.sh"
-for m in settings squashfs memory memkeep appslim slim props freeze idle kmod framework container input network sleep status cmd watchdog afterboot splash bootwatch diagboot mini-diag mini-update compile energy tz tester bgnice; do . "$VD/boot/lib/$m.sh"; done
+for m in settings squashfs memory memkeep appslim slim props freeze idle kmod framework container input network sleep status cmd watchdog afterboot splash bootwatch diagboot mini-diag mini-update compile energy readstat tz tester bgnice; do . "$VD/boot/lib/$m.sh"; done
 [ -f "$VD/boot/lib/host_trim.sh" ] && . "$VD/boot/lib/host_trim.sh"
 mkdir -p $SYS $W
 # 上次停在某个应用时留下的“当前应用显示参数”不带进这一次（开机时前台是桌面；appprof.sh）。
@@ -164,7 +164,7 @@ log_reopen() { if [ -d "$SYS" ] && { [ ! -f "$SYSTEM_IMG" ] || grep -q " $SYS " 
 open_app() { echo "$APP" > $X/ctl/app.tmp && mv -f $X/ctl/app.tmp $X/ctl/app; t "open: $APP"; }
 
 start_helpers() {
-    rm -rf $W/exiting $W/exit.ack     # 上一次回到 Kindle 的锁（do_exit）：解冻 / 重新开始后不再算数
+    rm -rf $W/exiting $W/exit.ack $W/wcover.stuck     # 上一次回到 Kindle 的锁（do_exit）：解冻 / 重新开始后不再算数
     kill $(cat $W/cmd.pid 2>/dev/null) 2>/dev/null   # 上次留下的命令监听（冻结期间还活着）
     watchdog &
     echo $! > $W/watchdog.pid
@@ -287,7 +287,8 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         t "thaw requested"
         framework_stop
         # Kindle OS 自动旋转（如 Scribe/KO3）可能把 fb0/rotate 翻到 2：解冻回 Android 前归零，防止显示与触摸 180° 倒置
-        if [ -w /sys/class/graphics/fb0/rotate ] && [ "$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')" = "2" ]; then
+        if type fb_rot_fix >/dev/null 2>&1; then fb_rot_fix "thaw"
+        elif [ -w /sys/class/graphics/fb0/rotate ] && [ "$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')" = "2" ]; then
             echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null && t "thaw: reset fb0/rotate 2 -> 0"
         fi
         type host_amazon_pause >/dev/null 2>&1 && host_amazon_pause || true
@@ -395,10 +396,14 @@ settings_load
 # 256MB RAM / 2GB storage pre-check (KPW2 feedback #47): fail cleanly with a readable notice instead of freezing on icon screen
 _pre_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
 _pre_df=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}')
-if [ "${_pre_mt:-0}" -gt 0 ] && [ "${_pre_mt:-0}" -lt 350000 ] 2>/dev/null && [ ! -f "$SYS/vdswap.img" ] && [ "${_pre_df:-999}" -lt 280 ] 2>/dev/null; then
-    t "low storage on 256MB device (${_pre_df}MB free, need >=280MB for 256MB swapfile): aborting cleanly"
-    vd_notice "VeraDroid Mini：256MB 机型需要至少 280 MB 剩余空间创建交换文件（当前仅剩 ${_pre_df} MB），请清理空间后重试" "VeraDroid Mini: 256MB Kindle needs >=280MB free for swapfile (only ${_pre_df}MB left)"
-    exit 1
+# GitHub #65：以前 256 MB 机型只要用户分区剩余 < 280 MB 就拒绝启动，但交换文件建在系统盘（$SYS/vdswap.img）里，判的不是同一个盘；
+# 而且 256 MB 机型现在默认不建交换文件。只在这次真的要建交换文件时看系统盘的剩余，不够就跳过交换文件（swapfile_on 自己也会跳过）照常启动。
+_pre_sf=0; type swapfile_mb >/dev/null 2>&1 && _pre_sf=$(swapfile_mb 2>/dev/null || echo 0)
+if [ "${_pre_mt:-0}" -gt 0 ] && [ "${_pre_mt:-0}" -lt 350000 ] 2>/dev/null && [ "${_pre_sf:-0}" -gt 0 ] 2>/dev/null && [ ! -f "$SYS/vdswap.img" ]; then
+    _pre_sdf=$(df -Pm "$SYS" 2>/dev/null | awk 'NR==2{print $4; exit}')
+    if [ "${_pre_sdf:-999}" -lt $((_pre_sf + 24)) ] 2>/dev/null; then
+        t "256MB device: only ${_pre_sdf}MB free on $SYS for a ${_pre_sf}MB swapfile (/mnt/base-us ${_pre_df}MB): starting with zram only"
+    fi
 fi
 # Mini v0.3.0 Parallel Page-Cache Prefetcher: only run on >=650MB RAM devices (PW6/Colorsoft/Scribe);
 # on 512MB Kindles (KPW3/KT5/PW5), prefetching 48MB during cold boot pegs CPU/eMMC and causes zram thrashing.

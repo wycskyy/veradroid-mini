@@ -1,6 +1,6 @@
 #!/bin/sh
 # uinput.ko + zram.ko (zram + zsmalloc in one module) for the KT3 3.10.53-lab126 kernel, from Amazon s own tree.
-#   sh build-extra.sh   (on the build host; tree kt3/amz already configured with the device config and built)
+#   sh build-extra.sh   (runs on the build host; tree kt3/amz already configured with the device config and built)
 set -eu
 W=$AOSP_WORK/kmod/kt3; T=$W/amz; K=$W/kt3-51621.kallsyms
 TC=$AOSP_WORK/src/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-
@@ -18,7 +18,7 @@ sed -i "0,/^static int __init zram_init(void)/s|^static int __init zram_init(voi
 sed -i "/^static int __init zram_init(void)/,/^{/{s|^{|{\n\tif (vd_zs_init()) return -ENOMEM;|}" $W/out-zram/zram_drv.c
 sed -i "/^static void __exit zram_exit(void)/,/^}/{s|^}|\tvd_zs_exit();\n}|}" $W/out-zram/zram_drv.c
 for d in out-uinput out-zram; do
-  docker run --rm --cpus=4 --memory=6g -v "$AOSP_WORK":"$AOSP_WORK" -w $T vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$W/$d modules 2>&1 | grep -E \"error|warning|WARNING\" || true"
+  docker run --rm --cpus=4 --memory=6g -v $AOSP_WORK:$AOSP_WORK -w $T vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$W/$d modules 2>&1 | grep -E \"error|warning|WARNING\" || true"
 done
 grep -E " __ksymtab_" $K | sed "s/.* __ksymtab_//" | sort -u > $W/exported.txt
 for m in out-uinput/uinput.ko out-zram/zram.ko; do

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the binder driver as an out-of-tree module for a Kindle kernel without CONFIG_ANDROID.
-# on the build host (docker vdaosp:7.1 + AOSP arm gcc 4.9). Nothing here touches a device.
+# Runs on the build host (docker vdaosp:7.1 + AOSP arm gcc 4.9). Nothing here touches a device.
 #
 #   sh build-binder.sh <kernel-tree> <device-config> <binder-src-dir> <device-kallsyms> <out-dir>
 #
@@ -92,7 +92,7 @@ CFLAGS_binder_main.o := -DTRACE_INCLUDE_PATH=$(src)
 EOF
 
 kbuild() {
-    docker run --rm $LIMITS -v "$AOSP_WORK":"$AOSP_WORK" -w $W/$KDIR vdaosp:7.1 sh -c "
+    docker run --rm $LIMITS -v $AOSP_WORK:$AOSP_WORK -w $W/$KDIR vdaosp:7.1 sh -c "
         set -e
         export ARCH=arm CROSS_COMPILE=$TC
         $1

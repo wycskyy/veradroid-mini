@@ -443,5 +443,12 @@ else
     fail "stale ss.pid from the previous run logs a false system_server restart after every boot"
 fi
 
+# R16 阅读与耗电统计（#386）：宿主记阅读时长（readstat.sh）、电量记录镜像给面板、面板统计页（ReadStats）
+if sh "$REPO_DIR/tests/readstats_test.sh" >/dev/null 2>&1; then
+    ok "reading time / battery stats (tests/readstats_test.sh)"
+else
+    fail "reading time / battery stats broken (tests/readstats_test.sh)"
+fi
+
 echo "=== Summary: PASS=$PASS FAIL=$FAIL ==="
 [ "$FAIL" -eq 0 ]

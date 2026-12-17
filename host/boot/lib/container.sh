@@ -16,6 +16,18 @@ touch_setup() {
     t "pt keys=${KFB_KEYS:-none}"
 }
 
+# 回到 Android 前把 fb0/rotate 恢复成开 Android 时用的值（$W/fb0.rotate.run，display_start 记下）：Kindle 原系统横屏是 1 / 3、
+# 自动旋转可能翻到 2，留着会让显示和触摸错位（#396 #397）。没有记录（旧版本开的）时只按老规矩处理 2 -> 0（KPW4 / Voyage 竖屏就是 3）
+fb_rot_fix() {
+    [ -w /sys/class/graphics/fb0/rotate ] || return 0
+    _rc=$(tr -dc '0-9' < /sys/class/graphics/fb0/rotate 2>/dev/null)
+    [ -n "$_rc" ] || return 0
+    if [ -f $W/fb0.rotate.run ]; then _rw=$(tr -dc '0-9' < $W/fb0.rotate.run 2>/dev/null); else [ "$_rc" = 2 ] || return 0; _rw=0; fi
+    _rw=${_rw:-0}
+    [ "$_rc" = "$_rw" ] && return 0
+    echo "$_rw" > /sys/class/graphics/fb0/rotate 2>/dev/null && t "${1:-display}: reset fb0/rotate $_rc -> $_rw"
+    return 0
+}
 display_prepare() {
     rm -rf $X; mkdir -p $X/ctl
     # 面板里的开关存在系统盘上（nativepanel.sh），$X 每次启动都是新的：拷一份过来，否则 MiniStub 面板读不到、按默认显示成“开”
@@ -25,6 +37,27 @@ display_prepare() {
     done
     if [ -x "$FBINK" ]; then
         eval "$($FBINK -e 2>/dev/null)"
+        # Kindle 原系统停在横屏（fb0/rotate 1 / 3，#396 #397 KT6）：算 $X/info 之前先转回竖屏，Android 不能按横屏尺寸开。
+        # 竖屏是几因机型而异（KPW4 / Voyage 是 3），所以依次试 3、0，用 FBInk 重读尺寸确认真的竖了；都不行就放回原值
+        if [ -n "${viewWidth:-}" ] && [ -n "${viewHeight:-}" ] && [ "$viewWidth" -gt "$viewHeight" ] 2>/dev/null && [ -w /sys/class/graphics/fb0/rotate ]; then
+            _fbr_orig=$(cat /sys/class/graphics/fb0/rotate 2>/dev/null | tr -dc '0-9')
+            [ -n "$_fbr_orig" ] && [ ! -f "$W/fb0.rotate.orig" ] && printf '%s\n' "$_fbr_orig" > "$W/fb0.rotate.orig"
+            _fbr_ok=0
+            for _fbr_try in 3 0 1; do
+                [ "$_fbr_try" = "$_fbr_orig" ] && continue
+                echo "$_fbr_try" > /sys/class/graphics/fb0/rotate 2>/dev/null || continue
+                eval "$($FBINK -e 2>/dev/null)"
+                if [ -n "${viewWidth:-}" ] && [ -n "${viewHeight:-}" ] && [ "$viewHeight" -gt "$viewWidth" ] 2>/dev/null; then
+                    t "display: reset landscape fb0/rotate ${_fbr_orig:-?} -> $_fbr_try (${viewWidth}x${viewHeight})"
+                    _fbr_ok=1
+                    break
+                fi
+            done
+            if [ "$_fbr_ok" != 1 ] && [ -n "$_fbr_orig" ]; then
+                echo "$_fbr_orig" > /sys/class/graphics/fb0/rotate 2>/dev/null || true
+                eval "$($FBINK -e 2>/dev/null)"
+            fi
+        fi
     else
         # No FBInk (some jailbreak packages omit it): read the real framebuffer.
         # PW5 reports virtual_size=1248 (stride) while visible modes=1236.
@@ -113,7 +146,12 @@ hwc_prepare() {
     case "${KFB_DIM:-20}" in off) echo -1 > $X/hwc.dim ;; ''|*[!0-9]*) echo 51 > $X/hwc.dim ;;
         *) d=${KFB_DIM}; [ "$d" -gt 100 ] && d=100; echo $((d * 255 / 100)) > $X/hwc.dim ;; esac
     # framework 项目：只有支持的镜像认这些开关文件，老镜像看不见它们；开启立省 16–30 MB 显存
-    if [ "${KFB_HWC:-1}" = 1 ] && [ "${KFB_ONEPAGE:-0}" = 1 ]; then touch $X/onepage; else rm -f $X/onepage; fi
+    # 单页只在 hwcomposer.kindle 真的在用时开（没有 hwc.off）。Mini 的 SquashFS 系统镜像里没有这个模块（bin/ 里也没有），
+    # 以前照样开单页：SurfaceFlinger 的软件 GLES 每一帧都直接画进显示桥正在读的那一页，libagl 一个矩形分两个三角形先后画，
+    # 桥接在合并 / 暂缓窗口之后才去读（0.4.59 起微信读书默认“清晰”：HOLD 35 + SETTLE 45），读到画了一半的帧，
+    # 屏幕上就是三角形 / 45 度斜线花屏（2026-12-10..12 群反馈：评论、键盘、切输入法、拉面板；KPW3/KPW4/KO2/KPW6/K8，
+    # 模拟器 TEARCHECK 复现）。两页轮换时 SurfaceFlinger 画的是另一页。有 hwc 时由 fb.lock 同步（android/hwcomposer）。
+    if [ "${KFB_HWC:-1}" = 1 ] && [ "${KFB_ONEPAGE:-0}" = 1 ] && [ ! -e $X/hwc.off ]; then touch $X/onepage; else rm -f $X/onepage; fi
     if [ "${KFB_RGB565:-0}" = 1 ]; then touch $X/rgb565; else rm -f $X/rgb565; fi
     if y8_enabled; then touch $X/y8; else rm -f $X/y8; fi
 }
@@ -147,22 +185,19 @@ display_start() {
         if [ ! -f "$W/fb0.rotate.orig" ] && [ -n "$_fb_rot" ]; then
             printf '%s\n' "$_fb_rot" > "$W/fb0.rotate.orig" 2>/dev/null || true
         fi
-        case "$(uname -r 2>/dev/null)" in
-            3.*|4.1.*)
-                if [ "$_fb_rot" = "2" ]; then
-                    if echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null; then
-                        t "display: fb0/rotate reset 2 -> 0 (orig=$(cat "$W/fb0.rotate.orig" 2>/dev/null))"
-                    else
-                        t "display: failed to reset fb0/rotate=2 -> 0"
-                    fi
-                    if [ "${KFB_AUTO_ROTATE:-1}" = "1" ] && [ "$(rot_deg)" = "0" ]; then
-                        KFB_ROTATE=180
-                        t "display: fb0/rotate=2 with KFB_AUTO_ROTATE=1 -> initial KFB_ROTATE=180"
-                    fi
-                fi
-                ;;
-        esac
+        if [ "$_fb_rot" = "2" ]; then
+            if echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null; then
+                t "display: fb0/rotate reset 2 -> 0 (orig=$(cat "$W/fb0.rotate.orig" 2>/dev/null))"
+            else
+                t "display: failed to reset fb0/rotate=2 -> 0"
+            fi
+            if [ "${KFB_AUTO_ROTATE:-1}" = "1" ] && [ "$(rot_deg)" = "0" ]; then
+                KFB_ROTATE=180
+                t "display: fb0/rotate=2 with KFB_AUTO_ROTATE=1 -> initial KFB_ROTATE=180"
+            fi
+        fi
     fi
+    [ -r /sys/class/graphics/fb0/rotate ] && tr -dc '0-9' < /sys/class/graphics/fb0/rotate > $W/fb0.rotate.run 2>/dev/null || true
     : > $W/epd.log   # 追加方式打开：watchdog 的 log_cap 截短它时，显示桥接着写在新的末尾（不会留下空洞）
     case "${KFB_SCROLLWFM:-0}" in 1|a2) _sa2=1 ;; *) _sa2=0 ;; esac
     case "$(uname -r 2>/dev/null)" in
@@ -482,7 +517,7 @@ container_start() {
     sysfont_prepare       # 系统字体：生成 $W/sysfont（run_in_ns 绑进去）
     hosts_prepare         # 屏蔽微信读书 RDelivery/RConfig 热更新域名（run_in_ns 绑进去）
     fstrim_defuse
-    appdata_owner_fix      # VeraHome 的数据目录维护者要和 packages.list 一致，否则 installd 不让它有数据目录
+    appdata_owner_fix      # VeraHome 的数据目录所有者要和 packages.list 一致，否则 installd 不让它有数据目录
     type saver_tree_fix >/dev/null 2>&1 && saver_tree_fix     # 屏保文件夹 / 转换缓存的主人（桌面 uid 变了、被 root 动过），saver.sh
     docs_snapshot         # 开机完成后 after_boot 拿它核对 Kindle 书库（docs_verify）
     type media_snapshot >/dev/null 2>&1 && media_snapshot   # 同样记下 VeraDroid-Media 各目录的文件个数（media_verify）
@@ -641,6 +676,7 @@ run_in_ns() {
         esac
     fi
     [ -n "$KFB_BTKEYS" ] && [ -c "$KFB_BTKEYS" ] && { touch $R/dev/input/event3; mount --bind "$KFB_BTKEYS" $R/dev/input/event3; }   # 蓝牙翻页器桥 veradroid-btkeys（bt.sh）
+    [ -n "$KFB_STYLUS" ] && [ -c "$KFB_STYLUS" ] && { touch $R/dev/input/event4; mount --bind "$KFB_STYLUS" $R/dev/input/event4; }   # Wacom / EMR 手写笔（KS3 / Scribe，input.sh，#286）
     mount --bind $X $R/dev/kfb
     # 墨水屏：系统里的显示后端直接写 Kindle 的帧缓冲、发刷新
     [ -e /dev/fb0 ] && { touch $R/dev/fb0; mount --bind /dev/fb0 $R/dev/fb0; }

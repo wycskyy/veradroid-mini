@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Standalone release packager for VeraDroid Mini (on the build host).
+# Standalone release packager for VeraDroid Mini (runs ON the build host).
 # NEVER writes to /root/ — stages in /tmp/ and outputs to $WORK/veradroid-mini/.
 #
 # Builds:

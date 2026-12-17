@@ -1,5 +1,5 @@
 #!/bin/sh
-# build-zram-lz4.sh <out-dir>: zram.ko with lz4 for the 3.0.35 and 3.10.53 sets (on the build host).
+# build-zram-lz4.sh <out-dir>: zram.ko with lz4 for the 3.0.35 and 3.10.53 sets (runs ON the build host).
 # Same zram sources as the shipped zram.ko of each set (build30.sh / build-zram.sh / build-kt3-extra.sh), patched by
 # patch-zram.py; lz4 = lib/lz4 of Amazon's PW4 linux-4.1.15. Without the module parameter vd_lz4=1 the module behaves like
 # the stock one (comp_algorithm shows only [lzo]); kmod.sh passes vd_lz4=1 only when ZRAM_LZ4=1.
@@ -13,7 +13,7 @@ one() { # name tree zram-src-dir
     z=$B/zlz4-$1; rm -rf $z; mkdir -p $z; cp $3/*.[ch] $3/Makefile $z/; rm -f $z/*.mod.c $z/vd_*
     python3 $HERE/patch-zram.py $z $L >/dev/null
     chmod -R a+rwX $z
-    docker run --rm --cpus=2 --memory=3g -v "$AOSP_WORK":"$AOSP_WORK" -v $WORK/aosp:$WORK/aosp -v $B:$B -w $2 vdaosp:7.1 \
+    docker run --rm --cpus=2 --memory=3g -v $AOSP_WORK:$AOSP_WORK -v $WORK/aosp:$WORK/aosp -v $B:$B -w $2 vdaosp:7.1 \
         sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$z modules > $z/build.log 2>&1; r=\$?; chmod -R a+rwX $z; exit \$r" || { grep -E "error" $z/build.log | head; return 1; }
     ${TC}nm -u $z/zram.ko | grep -q aeabi_uldivmod && { echo "$1: 64-bit division" >&2; return 1; }
     mkdir -p $OUT/$4; cp $z/zram.ko $OUT/$4/zram.ko; ${TC}strip --strip-debug $OUT/$4/zram.ko

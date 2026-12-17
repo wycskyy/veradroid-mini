@@ -11,7 +11,7 @@ FBINK_DIR ?= $WORK/rel-2025-build/fbink-build
 FBINK_LIB ?= $(FBINK_DIR)/Release/libfbink.a
 
 CFLAGS := -O2 -static -mcpu=cortex-a9 -std=gnu99 -Wall -Wextra -Werror \
-          -I$(FBINK_DIR) -ffunction-sections -fdata-sections
+          -I$(FBINK_DIR) -I$(FBINK_DIR)/stb -ffunction-sections -fdata-sections
 LDFLAGS := -static -Wl,--gc-sections
 LDLIBS := $(FBINK_LIB) -lm
 

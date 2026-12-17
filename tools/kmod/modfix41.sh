@@ -16,7 +16,7 @@ rm -rf amz-uinput-$NAME; mkdir -p amz-uinput-$NAME
 cp amz/src-$NAME/drivers/input/misc/uinput.c amz/src-$NAME/drivers/input/input-compat.h amz-uinput-$NAME/
 sed -i 's|"../input-compat.h"|"input-compat.h"|' amz-uinput-$NAME/uinput.c
 printf 'obj-m := uinput.o\nccflags-y := -fno-pic -I$(src)\n' > amz-uinput-$NAME/Makefile
-docker run --rm --cpus=4 --memory=6g -v "$AOSP_WORK":"$AOSP_WORK" -w $W/amz/src-$NAME vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$W/amz-uinput-$NAME modules >/dev/null; chmod -R a+rwX $W/amz-uinput-$NAME 2>/dev/null || true"
+docker run --rm --cpus=4 --memory=6g -v $AOSP_WORK:$AOSP_WORK -w $W/amz/src-$NAME vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$W/amz-uinput-$NAME modules >/dev/null; chmod -R a+rwX $W/amz-uinput-$NAME 2>/dev/null || true"
 python3 $T/modcrc.py check amz-uinput-$NAME/uinput.ko $NAME.crcs > amz-uinput-$NAME/uinput.ko.crccheck || { grep -v "^OK" amz-uinput-$NAME/uinput.ko.crccheck; echo "uinput CRCs differ"; exit 1; }
 cp amz-uinput-$NAME/uinput.ko $OUT/
 ${TC}strip --strip-debug $OUT/binder.ko $OUT/uinput.ko

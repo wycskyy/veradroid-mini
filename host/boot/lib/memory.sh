@@ -585,7 +585,7 @@ swapfile_mb() {
             _sm_mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
             if type single_app_active >/dev/null 2>&1 && single_app_active; then
                 if [ -n "$_sm_mt" ] && [ "$_sm_mt" -lt 350000 ] 2>/dev/null; then
-                    echo 256
+                    echo 0    # 256 MB 单应用：GitHub #65 实测磁盘交换文件从来没用上（全在 zram），不再建
                 elif [ -n "$_sm_mt" ] && [ "$_sm_mt" -le 614400 ] 2>/dev/null; then
                     echo 128
                 else

@@ -19,13 +19,13 @@ sed -i 's/^CONFIG_INITRAMFS_SOURCE=.*/CONFIG_INITRAMFS_SOURCE=""/' $T/.config
 # Weak stubs let vmlinux link: it is only built to check struct offsets, nothing of it goes into the modules.
 grep -q falcon_stub $T/arch/arm/kernel/Makefile || { printf 'int __attribute__((weak)) falcon_part_num_parse(void) { return 0; }\nint __attribute__((weak)) falcon_blk_kernel_sbios_call(void) { return 0; }\n' > $T/arch/arm/kernel/falcon_stub.c; echo 'obj-$(CONFIG_FALCON) += falcon_stub.o' >> $T/arch/arm/kernel/Makefile; chown 1000:1000 $T/arch/arm/kernel/falcon_stub.c; }
 sed -i 's/defined(@\([a-z_]*\))/@\1/g' $T/kernel/timeconst.pl
-docker run --rm --cpus=8 --memory=8g -v "$AOSP_WORK":"$AOSP_WORK" -w $T vdaosp:7.1 sh -c "
+docker run --rm --cpus=8 --memory=8g -v $AOSP_WORK:$AOSP_WORK -w $T vdaosp:7.1 sh -c "
   export ARCH=arm CROSS_COMPILE=$TC; (yes '' | make oldconfig) >/dev/null 2>&1; nice -n 12 make -j8 vmlinux modules_prepare > $O/$NAME.kbuild.log 2>&1 || { tail -20 $O/$NAME.kbuild.log; exit 1; }"
 python3 $B/kimg2.py $FS/kernel $O/$NAME.dev > /dev/null; python3 $W/imx41/tools/kimgsyms.py $O/$NAME.dev.Image > $O/$NAME.kallsyms
 PREPARED=1 sh $W/kt3/tools/build-binder.sh old30/src-$NAME old30/$NAME.config android-3.0-staging $O/$NAME.kallsyms old30/out-$NAME | tail -3
 rm -rf $O/zram-$NAME; mkdir -p $O/zram-$NAME; cp $T/drivers/staging/zram/*.[ch] $O/zram-$NAME/
 printf 'obj-m := zram.o\nzram-y := zram_drv.o zram_sysfs.o xvmalloc.o\nccflags-y := -I$(src) -fno-pic -UCONFIG_ZRAM_DEBUG\n' > $O/zram-$NAME/Makefile
-docker run --rm --cpus=4 --memory=6g -v "$AOSP_WORK":"$AOSP_WORK" -w $T vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$O/zram-$NAME modules >/dev/null 2>&1; chmod -R a+rwX $O/zram-$NAME 2>/dev/null || true"
+docker run --rm --cpus=4 --memory=6g -v $AOSP_WORK:$AOSP_WORK -w $T vdaosp:7.1 sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$O/zram-$NAME modules >/dev/null 2>&1; chmod -R a+rwX $O/zram-$NAME 2>/dev/null || true"
 grep -E ' __ksymtab_' $O/$NAME.kallsyms | sed 's/.* __ksymtab_//' | sort -u > $O/$NAME.exported
 for m in out-$NAME/binder.ko zram-$NAME/zram.ko; do
   ${TC}nm -u $O/$m | awk '{print $2}' | grep -v '^__aeabi_\|^__gnu_mcount_nc$' | sort -u | comm -23 - $O/$NAME.exported > $O/$NAME.missing || true

@@ -7,7 +7,7 @@
         { "name": "安装 / 更新 VeraDroid Mini", "priority": 1, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/install.sh", "exitmenu": true },
         { "name": "启动 VeraDroid Mini", "priority": 2, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/start.sh", "exitmenu": true },
         { "name": "一键排障并上传日志", "priority": 3, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/repair.sh", "exitmenu": true },
-        { "name": "卸载 VeraDroid Mini", "priority": 4, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/uninstall.sh", "exitmenu": true }
+        { "name": "卸载 VeraDroid Mini（点两次，微信读书数据一起删）", "priority": 4, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/uninstall.sh", "exitmenu": true }
       ]
     }
   ]

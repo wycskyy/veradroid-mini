@@ -231,6 +231,26 @@ sqsh_mount() {
         fi
     fi
 
+    # hwcomposer.kindle.so（系统合成，android/hwcomposer，和完整版同一个文件）：SquashFS 镜像里没有这个模块，/system/lib/hw 只读，
+    # 下面那段按文件绑定的办法装不上（目标文件不存在），Mini 一直跑的是 SurfaceFlinger 的软件 GLES：每一帧都直接画进显示桥正在读
+    # 的那一页，libagl 一个矩形分两个三角形先后画，桥接读到画了一半的帧就是三角形 / 45 度斜线花屏（2026-12-12 群反馈，模拟器
+    # TEARCHECK：pw3 12 轮面板 78 次，pw5 95 次；只关单页还剩 31 次）。和 keylayout 一样换成内存里的副本（镜像原有的
+    # gralloc / keystore + bin/ 里的模块）再绑定上去；模块和显示桥用 fb.lock 同步。KFB_HWC=0 时模块看到 hwc.off 不加载。
+    if [ -f "$VD/bin/hwcomposer.kindle.so" ] && [ -d "$R/system/lib/hw" ] && [ ! -f "$R/system/lib/hw/hwcomposer.kindle.so" ]; then
+        if [ ! -f "$W/hw/hwcomposer.kindle.so" ] || ! cmp -s "$VD/bin/hwcomposer.kindle.so" "$W/hw/hwcomposer.kindle.so"; then
+            rm -rf "$W/hw.new" && mkdir -p "$W/hw.new" && cp -a "$R/system/lib/hw"/. "$W/hw.new/" 2>/dev/null \
+                && cp "$VD/bin/hwcomposer.kindle.so" "$W/hw.new/hwcomposer.kindle.so" && chmod 644 "$W/hw.new/hwcomposer.kindle.so" \
+                && rm -rf "$W/hw" && mv "$W/hw.new" "$W/hw" || rm -rf "$W/hw.new"
+        fi
+        if [ -f "$W/hw/hwcomposer.kindle.so" ]; then
+            if [ "$_sq_in_ns" = 1 ]; then
+                mount --bind "$W/hw" "$R/system/lib/hw" 2>/dev/null || true
+            elif ! grep -q " $R/system/lib/hw " /proc/mounts 2>/dev/null; then
+                mount --bind "$W/hw" "$R/system/lib/hw" 2>/dev/null && t "[sqsh] hwcomposer.kindle.so installed (RAM copy of /system/lib/hw)" || true
+            fi
+        fi
+    fi
+
     # Bind-mount updated libvdshim.so / hwcomposer.kindle.so over read-only SquashFS if newer
     if [ -f "$VD/bin/libvdshim.so" ] && [ -f "$R/system/lib/libvdshim.so" ] &&
        ! cmp -s "$VD/bin/libvdshim.so" "$R/system/lib/libvdshim.so"; then
@@ -255,6 +275,7 @@ sqsh_umount() {
         "$R/system/priv-app/MiniStub/MiniStub.apk" \
         "$R/system/lib/libvdshim.so" \
         "$R/system/lib/hw/hwcomposer.kindle.so" \
+        "$R/system/lib/hw" \
         "$R/system/bin/netd"; do
         grep -q " $_mp " /proc/mounts 2>/dev/null && { umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true; }
     done

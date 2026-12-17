@@ -95,12 +95,15 @@ appprof_fg() {
     ap_new=$(appprof_lines "$ap_spec" | grep -v '^KEEPALIVE=\|^BGSTOP=\|^OEC_\|^SLIM=')
     # 用户在全局里明确设置了按页全刷（settings.conf 里有 KFB_FLASH=）：内置推荐不能覆盖用户的全局设置。
     # 用户自己给这个应用存的设置（u / ub）照旧生效。
-    if [ -n "$ap_new" ] && grep -q '^KFB_FLASH=' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
+    # GitHub mini#16：以前只剥内置推荐（src=b）；老版本给微信读书存过的用户行（settings.apps，src=u/ub）里的 KFB_FLASH=10
+    # 照样盖掉面板，“自动全刷”换哪档都是每 10 页。Mini 的面板是唯一入口，全局里有这个键就一律以全局为准。
+    if [ -n "$ap_new" ] && grep -q '^KFB_FLASH=' "$SYS/settings.conf" 2>/dev/null; then
         ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_FLASH=')
     fi
     # 刷新档位同理：Mini 默认的面板（MiniPanelActivity）点“清晰 / 均衡 / 极速”只写全局 KFB_SMOOTH，微信读书的内置推荐
     # （KFB_SMOOTH=2）每次都盖回去，按钮点了没有任何效果（2026-12-08 模拟器 pw6：面板选极速，日志仍是
     # “app display com.tencent.weread.eink: same as before (KFB_SMOOTH=2 ...)”）。用户在全局里明确选过档位，内置推荐就不再改档位。
+    # 只剥内置推荐（src=b）：极速面板的“模式：极速 / 清晰”是给前台应用单独存的（settings.apps，src=u），要照样生效（门禁 FIX1）
     if [ -n "$ap_new" ] && grep -q '^KFB_SMOOTH=' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
         ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_SMOOTH=\|^KFB_MODE=\|^KFB_HOLD=\|^KFB_SETTLE=')
     fi

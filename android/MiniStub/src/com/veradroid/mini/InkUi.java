@@ -74,6 +74,8 @@ final class InkUi {
         Builder(Activity a) { this.a = a; }
         Builder title(String s) { title = s; return this; }
         Builder message(String s) { message = s; return this; }
+        private boolean scroll;
+        Builder scrollable() { scroll = true; return this; }
         Builder items(String[] s, int checked, OnPick p) { items = s; this.checked = checked; pick = p; return this; }
         Builder negative(String s, Runnable r) { negative = s; negAction = r; return this; }
         Builder positive(String s, Runnable r) { positive = s; posAction = r; return this; }
@@ -99,7 +101,20 @@ final class InkUi {
             if (message != null) {
                 TextView m = text(a, message, 16, false);
                 m.setLineSpacing(0, 1.2f);
-                root.addView(m);
+                if (scroll) {
+                    // 长内容（统计页）：放进能翻的框里，高度最多屏幕的 65%，底下的按钮不会被挤出屏幕
+                    android.widget.ScrollView sv = new android.widget.ScrollView(a);
+                    sv.setVerticalScrollBarEnabled(true);
+                    sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                    sv.addView(m);
+                    int dw = Math.min(a.getResources().getDisplayMetrics().widthPixels - dp(a, 40), dp(a, 520)) - dp(a, 36);
+                    m.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, dw), View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    int maxH = (int) (a.getResources().getDisplayMetrics().heightPixels * 0.65f);
+                    root.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                            m.getMeasuredHeight() > maxH ? maxH : LinearLayout.LayoutParams.WRAP_CONTENT));
+                } else {
+                    root.addView(m);
+                }
             }
             if (items != null) {
                 for (int i = 0; i < items.length; i++) {

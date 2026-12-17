@@ -23,12 +23,17 @@ DIAG_URL=${DIAG_URL:-https://veradroid.wenjin.jp/api/diag/upload}
 DRY_RUN=${DRY_RUN:-0}
 
 # --- Screen & Output Helpers ---
+# /mnt/base-us、/mnt/us 是 noexec 挂载：[ -x ] 成立、真跑却 Permission denied，以前就一直退回 eips（只显示英文）。
+# 先原地试跑，跑不起来拷到 /var/tmp（tmpfs，可执行）再试（同完整版管理器）。
 FBINK_BIN=
-for _c in "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
-    [ -n "$_c" ] && [ -x "$_c" ] && { FBINK_BIN=$_c; break; }
+for _c in "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /var/local/kmc/kindlehf/bin/fbink /var/local/kmc/kindlepw2/bin/fbink /mnt/us/libkh/bin/fbink /mnt/us/koreader/fbink; do
+    [ -n "$_c" ] && [ -f "$_c" ] || continue
+    if "$_c" -e >/dev/null 2>&1; then FBINK_BIN=$_c; break; fi
+    cp -f "$_c" /var/tmp/vd-mini-mgr-fbink 2>/dev/null && chmod 755 /var/tmp/vd-mini-mgr-fbink 2>/dev/null \
+        && /var/tmp/vd-mini-mgr-fbink -e >/dev/null 2>&1 && { FBINK_BIN=/var/tmp/vd-mini-mgr-fbink; break; }
 done
 FONT_BIN=
-for _f in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium.ttf /usr/java/lib/fonts/MYingHeiSMedium.ttf; do
+for _f in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium.ttf /usr/java/lib/fonts/MYingHeiSMedium.ttf /usr/java/lib/fonts/MHeiM18030_E.ttf /usr/java/lib/fonts/MYingHei_18030_C-Medium.ttf; do
     [ -f "$_f" ] && { FONT_BIN=$_f; break; }
 done
 
@@ -47,7 +52,9 @@ say() {
     _en=${2:-$1}
     printf '%s\n' "$_msg"
     if [ "${MGR_NO_EINK:-0}" != 1 ] && [ ! -t 1 ]; then
-        if [ -n "$FBINK_BIN" ] && [ -x "$FBINK_BIN" ] && [ -n "$FONT_BIN" ]; then
+        # KUAL 关掉菜单、Kindle 重画主页要一点时间：第一次画之前等一下，否则会被盖掉（同完整版管理器）
+        [ "${MGR_SAID:-0}" = 1 ] || { MGR_SAID=1; sleep 1; }
+        if [ -n "$FBINK_BIN" ] && [ -n "$FONT_BIN" ]; then
             "$FBINK_BIN" -q -c -t regular="$FONT_BIN",px=24,top=36,left=28,right=28 "$_msg" >/dev/null 2>&1 && return 0
         fi
         if command -v eips >/dev/null 2>&1; then
@@ -55,6 +62,34 @@ say() {
             eips 1 3 "$_en" >/dev/null 2>&1 || true
         fi
     fi
+}
+
+# 会删东西的操作要确认：KUAL / 书库里没有键盘，第一次只说明，10 秒后、2 分钟内再点一次同一项才执行（同书库里的“VeraDroid Mini 卸载”）。
+# 以前 KUAL 里误点一下“彻底卸载”，书、账号、设置马上全删。终端里问 y/N；--yes 跳过。
+MGR_YES=${MGR_YES:-0}
+MGR_CONFIRM_FILE=${MGR_CONFIRM_FILE:-/tmp/vd-mini-manager.confirm}
+confirm_twice() { # 动作名 说明
+    [ "$MGR_YES" = 1 ] && return 0
+    [ "$DRY_RUN" = 1 ] && return 0
+    if [ -t 0 ]; then
+        printf '%s\n确定要执行吗？输入 y 确认 [y/N]: ' "$2"
+        IFS= read -r _cf_a || return 1
+        case "$_cf_a" in y|Y|yes|YES) return 0 ;; esac
+        echo "已取消，什么都没改"
+        return 1
+    fi
+    _cf_now=$(date +%s 2>/dev/null || echo 0)
+    _cf_act=; _cf_t=
+    read -r _cf_act _cf_t < "$MGR_CONFIRM_FILE" 2>/dev/null || true
+    rm -f "$MGR_CONFIRM_FILE" 2>/dev/null
+    case "$_cf_t" in ''|*[!0-9]*) _cf_t=0 ;; esac
+    if [ "$_cf_act" = "$1" ] && [ $((_cf_now - _cf_t)) -ge 10 ] && [ $((_cf_now - _cf_t)) -le 120 ]; then
+        return 0
+    fi
+    echo "$1 $_cf_now" > "$MGR_CONFIRM_FILE" 2>/dev/null
+    say "$2
+【需要确认】10 秒后、2 分钟内在 KUAL 里再点一次同一项才会执行；不想做就什么都不用点" "Tap the same item again in 10 s - 2 min to confirm"
+    return 1
 }
 
 run_t() { # seconds cmd...
@@ -227,28 +262,34 @@ cmd_install() {
         say "提示：检测到完整版 VeraDroid ($MAINLINE_VD)，Mini 与完整版相互独立，请勿同时运行。" \
             "Note: Full VeraDroid detected; do not run simultaneously."
     fi
-    _bs=
+    # 先下载官网最新的安装器；下载失败才用 Kindle 里留着的（留着的可能是很久以前的旧版：12-13 群反馈每次都从旧版重装）
+    _local=
     for _cand in "$VD/bootstrap-mini.sh" "$US_ROOT/documents/bootstrap-mini.sh" "$US_ROOT/bootstrap-mini.sh"; do
-        [ -f "$_cand" ] && { _bs=$_cand; break; }
+        [ -f "$_cand" ] && { _local=$_cand; break; }
     done
     if [ "$DRY_RUN" = 1 ]; then
-        echo "[DRY_RUN] install: model=$_mod fam=$_fam bootstrap=${_bs:-download}"
+        echo "[DRY_RUN] install: model=$_mod fam=$_fam bootstrap=download (fallback ${_local:-none})"
         return 0
     fi
-    if [ -z "$_bs" ]; then
-        _bs="/tmp/bootstrap-mini.$$.sh"
-        fetch_text "$MINI_BOOTSTRAP_MIRROR" "$MINI_BOOTSTRAP_URL" > "$_bs" || {
-            rm -f "$_bs"
+    _bs="/tmp/bootstrap-mini.$$.sh"
+    if fetch_text "$MINI_BOOTSTRAP_MIRROR" "$MINI_BOOTSTRAP_URL" > "$_bs" && [ -s "$_bs" ] && sh -n "$_bs" 2>/dev/null; then
+        chmod +x "$_bs"
+    else
+        rm -f "$_bs"
+        if [ -n "$_local" ]; then
+            say "下载最新安装器失败，改用 Kindle 里已有的：$_local" "Download failed; using local $_local"
+            _bs=$_local
+        else
             say "下载 bootstrap-mini.sh 失败，请检查网络连接。" "Failed to download bootstrap-mini.sh"
             return 1
-        }
-        chmod +x "$_bs"
+        fi
     fi
     sh "$_bs"
 }
 
 # --- 3. Clean Install ---
 cmd_clean_install() {
+    confirm_twice clean-install "彻底重装会删掉 Mini 的系统盘（微信读书要重新登录、下载过的书要重新下），再重新安装" || return 0
     say "正在执行 VeraDroid Mini 彻底清理并重新安装..." "Running Mini clean install..."
     if [ "$DRY_RUN" = 1 ]; then
         echo "[DRY_RUN] clean-install: would stop container, unmount loops, remove $SYSTEM_IMG and $VD/boot, then install"
@@ -314,15 +355,47 @@ cmd_update() {
     cmd_install
 }
 
+# 彻底卸载（#372）：先照常卸载，再把普通卸载特意留下的东西也删掉（backup 里书 / 账号的副本、字体、屏保、logs、state，
+# 以及老版本放在根目录的 veradroid-mini-media-keep），之后重新安装就是全新的。
+cmd_uninstall_all() {
+    confirm_twice uninstall-all "彻底卸载 Mini：连同保留的书、账号、字体、屏保和日志一起删，删了找不回来（Kindle 自己的书不动）" || return 0
+    MGR_CONFIRMED=1 MGR_UNINSTALL_ALL=1 cmd_uninstall || return $?
+    if [ "$DRY_RUN" = 1 ]; then echo "[DRY_RUN] uninstall-all: also remove $VD entirely, $SYSTEM_IMG and /mnt/base-us/veradroid-mini-media-keep"; return 0; fi
+    case "$VD" in */veradroid-mini) ;; *) say "目录 $VD 不像 Mini 的目录，没有删" "Unexpected directory $VD, not removed"; return 1 ;; esac
+    rm -rf "$VD" /mnt/base-us/veradroid-mini-media-keep 2>/dev/null || true
+    # 普通卸载因为空间不够 / 被占用留下的系统盘镜像（书在里面）也删。还被 loop 占着就先不删：删了空间也要重启才放出来，
+    # 界面却会说“全删了”（2026-12-17 审查）
+    if [ -f "$SYSTEM_IMG" ] && cat ${MGR_SYSBLOCK:-/sys/block}/loop*/loop/backing_file 2>/dev/null | grep -qF "${SYSTEM_IMG##*/}"; then
+        say "${SYSTEM_IMG##*/} 还被占用着，现在删不能放出空间：请重启 Kindle 后再点一次「彻底卸载」" "${SYSTEM_IMG##*/} is still in use: reboot, then run uninstall-all again"
+        return 1
+    fi
+    rm -f "$SYSTEM_IMG" 2>/dev/null || true
+    [ -f "$SYSTEM_IMG" ] && say "${SYSTEM_IMG##*/} 删不掉：请重启 Kindle 后再点一次「彻底卸载」" "${SYSTEM_IMG##*/} could not be removed: reboot and try again"
+    say "保留的书、账号、字体、屏保和日志也一起删掉了，下次安装就是全新的" "Kept books, account and logs were removed too"
+}
+
 # --- 6. Uninstall ---
 cmd_uninstall() {
+    [ "${MGR_CONFIRMED:-0}" = 1 ] || confirm_twice uninstall "卸载 Mini：微信读书下载的书和账号会留在 veradroid-mini/backup，重新安装时放回去（Kindle 的书不动）" || return 0
     say "正在卸载 VeraDroid Mini 并恢复 Kindle 环境..." "Uninstalling VeraDroid Mini..."
     if [ "$DRY_RUN" = 1 ]; then
         echo "[DRY_RUN] uninstall: stop container, release loops/mounts, reset preventScreenSaver=0, clear wifi.sleepoff/useroff, remove $SYSTEM_IMG, $VD, $SYS, $US_ROOT/documents/VeraDroid-Mini.sh, KUAL entries"
         return 0
     fi
-    if [ -x "$VD/boot/uninstall.sh" ]; then
-        sh "$VD/boot/uninstall.sh"
+    if [ -f "$VD/boot/uninstall.sh" ]; then
+        # 卸载器会删掉 $VD（连同它自己）：先拷到 /tmp 再跑（同 KUAL / 书库的卸载入口）
+        cp -f "$VD/boot/uninstall.sh" /tmp/vd-mini-uninstall.$$.sh 2>/dev/null || true
+        ( cd / && sh /tmp/vd-mini-uninstall.$$.sh </dev/null ); _un_rc=$?
+        rm -f /tmp/vd-mini-uninstall.$$.sh
+        # 以卸载器退出码为准。退出码 0 而系统盘镜像还在，是它故意留的（空间不够把书拷出来 / 镜像还被占着）：
+        # 以前这里也报“没做完、再点一次”，第二次 boot/ 已经没了，走下面的旧方式把镜像连书一起删掉（2026-12-17 审查）
+        if [ "$_un_rc" != 0 ] || [ -d "$VD/boot" ]; then
+            say "卸载没有做完（退出码 $_un_rc，原因见 veradroid-mini/logs/uninstall.log）：重启 Kindle 后再点一次；还不行请点「上传诊断日志」" \
+                "Uninstall incomplete (rc $_un_rc): reboot and try again"
+            return 1
+        fi
+        [ -f "$SYSTEM_IMG" ] && [ "${MGR_UNINSTALL_ALL:-0}" != 1 ] && say "系统已删除，但 ${SYSTEM_IMG##*/} 留着（空间不够时书和账号在里面，或者它还被占用）：重新安装会接着用；不要了就重启后点「彻底卸载」" \
+            "Uninstalled; ${SYSTEM_IMG##*/} kept (books inside or still in use)"
     else
         [ -x "$VD/boot/stop.sh" ] && sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
         for _mp in "$SYS/data/media/0/Fonts" "$SYS/system" "$SYS"; do
@@ -332,8 +405,21 @@ cmd_uninstall() {
         command -v lipc-set-prop >/dev/null 2>&1 && {
             run_t 5 lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 || true
         }
-        rm -f "$SYSTEM_IMG" "$US_ROOT/documents/VeraDroid-Mini.sh" "$US_ROOT/documents/VeraDroid-Mini-Install.sh" 2>/dev/null || true
-        rm -rf "$VD" "$SYS" "$W" "$US_ROOT/extensions/VeraDroid-Mini" "$US_ROOT/extensions/veradroid-mini-manager" 2>/dev/null || true
+        # 没有卸载器时：镜像（上次空间不够留下的书可能在里面）和 backup/（上次卸载留的书和账号）普通卸载不删，彻底卸载才删
+        if [ "${MGR_UNINSTALL_ALL:-0}" = 1 ]; then
+            rm -f "$SYSTEM_IMG" 2>/dev/null || true
+            rm -rf "$VD" 2>/dev/null || true
+        else
+            [ -f "$SYSTEM_IMG" ] && say "${SYSTEM_IMG##*/} 没有删（里面可能有书和账号）；不要了请点「彻底卸载」" "${SYSTEM_IMG##*/} kept (may hold books)"
+            for _x in "$VD"/* "$VD"/.[!.]*; do
+                [ -e "$_x" ] || continue
+                case "${_x##*/}" in backup) continue ;; esac
+                rm -rf "$_x" 2>/dev/null || true
+            done
+            rmdir "$VD" 2>/dev/null || true
+        fi
+        rm -f "$US_ROOT/documents/VeraDroid-Mini.sh" "$US_ROOT/documents/VeraDroid-Mini-Install.sh" 2>/dev/null || true
+        rm -rf "$SYS" "$W" "$US_ROOT/extensions/VeraDroid-Mini" "$US_ROOT/extensions/veradroid-mini-manager" 2>/dev/null || true
     fi
     # 不管走哪条卸载路径：把旧版本留下的 wifid enable=0 交还 Kindle（否则卸载后原系统 Wi-Fi 仍打不开）
     if command -v lipc-set-prop >/dev/null 2>&1 && [ "$(run_t 4 lipc-get-prop com.lab126.wifid enable | tr -d ' \r\n')" = 0 ]; then
@@ -552,7 +638,8 @@ cmd_upload_log() {
         say "诊断日志上传成功！诊断编号: $_file" "Diag uploaded OK! ID: $_file"
         return 0
     fi
-    say "诊断日志上传失败: $(printf '%s' "$_r" | tr '\n' ' ' | cut -c1-100)" "Diag upload failed"
+    say "诊断日志上传失败: $(printf '%s' "$_r" | tr '\n' ' ' | cut -c1-100)
+先确认 Wi-Fi 连着再点一次；还不行：用 USB 把 Kindle 根目录的 veradroid-mini-diag-report.txt 发给我们" "Diag upload failed: check Wi-Fi; or send veradroid-mini-diag-report.txt via USB"
     return 1
 }
 
@@ -665,7 +752,9 @@ VeraDroid Mini 统一管理工具 (veradroid-mini-manager.sh)
   --clean-install  彻底清理后重新安装
   --check-update   只读检查在线更新（mini-latest.json）
   --update         在线 OTA 更新（dl.wenjin.jp 镜像优先）
-  --uninstall      完整卸载并恢复 Kindle 原生环境
+  --uninstall      卸载并恢复 Kindle 原生环境（书和账号留在 backup）
+  --uninstall-all  彻底卸载（书、账号、设置全删）
+  --yes, -y        跳过“点两次”确认
   --diagnose       深度诊断并生成 /mnt/us/veradroid-mini-diag-report.txt
   --upload-log     隐私安全打包上传诊断日志并显示诊断编号
   --optimize       一键修复权限/清理临时文件/重置Wi-Fi与屏保/同步字体/拉取云端AOT
@@ -685,7 +774,8 @@ interactive_menu() {
         printf '6. 深度诊断 (--diagnose)\n'
         printf '7. 上传诊断日志 (--upload-log)\n'
         printf '8. 一键优化与修复 (--optimize)\n'
-        printf '9. 完整卸载 (--uninstall)\n'
+        printf '9. 卸载，书和账号保留 (--uninstall)\n'
+        printf 'a. 彻底卸载，全删 (--uninstall-all)\n'
         printf '0. 退出\n'
         printf '请选择 [0-9]: '
         read -r _ch || break
@@ -699,12 +789,19 @@ interactive_menu() {
             7) cmd_upload_log ;;
             8) cmd_optimize ;;
             9) cmd_uninstall ;;
+            a|A) cmd_uninstall_all ;;
             0|q|Q) break ;;
             *) printf '无效选项: %s\n' "$_ch" ;;
         esac
     done
 }
 
+# --yes / -y 可以放在任何位置
+_mgr_act=
+for _a in "$@"; do
+    case "$_a" in --yes|-y) MGR_YES=1 ;; *) [ -z "$_mgr_act" ] && _mgr_act=$_a ;; esac
+done
+set -- ${_mgr_act:+"$_mgr_act"}
 case "${1:-}" in
     --status)        cmd_status ;;
     --install)       cmd_install ;;
@@ -712,6 +809,7 @@ case "${1:-}" in
     --check-update)  cmd_check_update ;;
     --update)        cmd_update ;;
     --uninstall)     cmd_uninstall ;;
+    --uninstall-all) cmd_uninstall_all ;;
     --diagnose)      cmd_diagnose ;;
     --upload-log)    cmd_upload_log ;;
     --optimize)      cmd_optimize ;;

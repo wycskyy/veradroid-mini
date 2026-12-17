@@ -621,6 +621,7 @@ watchdog() {
             type weread_aot_autosync_tick >/dev/null 2>&1 && weread_aot_autosync_tick     # 开机后自动装微信读书云端 AOT（mini-update.sh）
         fi
         [ -f $W/saver_frozen ] || { type bat_log >/dev/null 2>&1 && bat_log; }
+        type rd_tick >/dev/null 2>&1 && rd_tick     # 阅读时长（readstat.sh）：不读了 / 冻结时把攒着的一段写出去
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; elif [ ! -f $W/idlefz ]; then bat_poke_tick; fi
         # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后立刻触发
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }

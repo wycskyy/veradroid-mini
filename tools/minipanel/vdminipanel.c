@@ -29,6 +29,42 @@
 
 #include "fbink.h"
 
+/* icon: decode the cover and write a small grayscale PNG (Kindle library "live cover"). FBInk keeps its own
+ * stb_image private (static), so this file carries its own static copy; stb is third-party code, its warnings
+ * are not ours (-Werror). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wshift-negative-value"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#pragma GCC diagnostic ignored "-Wold-style-declaration"
+#pragma GCC diagnostic ignored "-Wclobbered"
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_PSD
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#define STBI_NO_TGA
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_MAX_DIMENSIONS (1 << 13)
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_STATIC
+#include "stb_image_write.h"
+#pragma GCC diagnostic pop
+/* gcc 5 reports unused static functions at the end of the file, after the pop: the unused stb writers. */
+#pragma GCC diagnostic ignored "-Wunused-function"
+
 #define DEFAULT_BAR_HEIGHT   28
 #define DEFAULT_TIMEOUT_SEC  30
 #define BORDER_PX            4
@@ -866,7 +902,7 @@ static int cmd_panel(int argc, char **argv) {
           wifi_on ? "wifi 0" : "wifi 1", 0xFF },
         /* 反色（#184：极速面板里加反色），宿主的 invert 命令（cmd.sh，切换 KFB_INVERT）；关闭：只收起面板 */
         { x0, r4, col_w, btn_h, "反色",        "Invert",        "invert",        0xFF },
-        { x1, r4, col_w, btn_h, "关闭",        "Close",         "close",         0xFF },
+        { x1, r4, col_w, btn_h, "息屏",        "Sleep",         "sleepnow",      0xFF },   /* 群反馈：面板加熄屏；点空白处照样关面板 */
         { x0, y1, col_w, btn_h, "暖光 -",      "Warmth -",      "wm_down",       0xFF },
         { x1, y1, col_w, btn_h, "暖光 +",      "Warmth +",      "wm_up",         0xFF },
     };
@@ -1840,6 +1876,33 @@ static bool url_has_bookid(const char *url, const char *book_id, bool numeric_id
     return false;
 }
 
+/* #247 (KT6 Mini 0.4.70, "the cover screensaver is the wrong book again"): one CB_ book drew two different
+ * pictures on different days, both match=2. The id also sits in rows that have no cover column (reading progress,
+ * shelf order ...); the "first URL after the id" was then the cover in the NEXT row, i.e. another book's, and which
+ * file / occurrence got scanned first decided the picture. A row's own cover comes before the next row's bookId:
+ * when another bookId (CB_ + 20 id characters, or a standalone run of 6+ ASCII digits; SQLite stores integers in
+ * binary, so a digit run in a record is a TEXT column such as another bookId) lies between this id and the URL,
+ * the URL belongs to that other row and is not taken. */
+static bool other_bookid_between(const uint8_t *buf, size_t from, size_t to, const char *book_id) {
+    size_t blen = strlen(book_id);
+    for (size_t k = from; k < to; k++) {
+        if (k + 3 <= to && buf[k] == 'C' && buf[k + 1] == 'B' && buf[k + 2] == '_') {
+            size_t e = k + 3;
+            while (e < to && is_bookid_char(buf[e])) e++;
+            if (e - k >= 20 && !(e - k == blen && memcmp(buf + k, book_id, blen) == 0)) return true;
+            k = e;
+            continue;
+        }
+        if (buf[k] >= '0' && buf[k] <= '9' && (k == from || buf[k - 1] < '0' || buf[k - 1] > '9')) {
+            size_t e = k;
+            while (e < to && buf[e] >= '0' && buf[e] <= '9') e++;
+            if (e - k >= 6 && !(e - k == blen && memcmp(buf + k, book_id, blen) == 0)) return true;
+            k = e;
+        }
+    }
+    return false;
+}
+
 /* Scan one WeRead DB / WAL / MMKV / prefs file. Returns the best score found (0, 2, 3); out_path gets that cover. */
 static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
                                          const char *root, const char *fallback_root,
@@ -1889,8 +1952,9 @@ static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
             for (size_t j = i + blen; j + 16 < fwd_hi; j++) {
                 size_t ul = extract_url_at(buf, j, fwd_hi, url, sizeof(url));
                 if (ul == 0) continue;
-                /* the first URL after the id belongs to this row: try it, then stop either way */
-                if (is_cover_url(url)) {
+                /* the first URL after the id belongs to this row: try it, then stop either way.
+                 * Unless another bookId comes first: then this row had no cover and the URL is the next row's (#247). */
+                if (is_cover_url(url) && (url_has_bookid(url, book_id, numeric_id) || !other_bookid_between(buf, i + blen, j, book_id))) {
                     int sc = url_has_bookid(url, book_id, numeric_id) ? 3 : (occ == 2 ? 2 : 0);
                     if (sc > best && try_url_str(url, ul, root, fallback_root, hit, sizeof(hit))) {
                         best = sc;
@@ -1905,7 +1969,7 @@ static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
             for (size_t j = i; j > bwd_lo; j--) {
                 size_t ul = extract_url_at(buf, j - 1, i, url, sizeof(url));
                 if (ul == 0) continue;
-                if (is_cover_url(url)) {
+                if (is_cover_url(url) && (url_has_bookid(url, book_id, numeric_id) || !other_bookid_between(buf, j - 1 + ul, i, book_id))) {
                     int sc = url_has_bookid(url, book_id, numeric_id) ? 3 : (occ == 2 ? 2 : 0);
                     if (sc > best && try_url_str(url, ul, root, fallback_root, hit, sizeof(hit))) {
                         best = sc;
@@ -2148,12 +2212,136 @@ static int cmd_cover(int argc, char **argv) {
     return 0;
 }
 
+/* Find the cover the same way `cover` does (standby.png first, then the currently-reading bookId). */
+static const char *find_cover_any(const char *root, const char *fallback_root, char *chosen, size_t csz,
+                                  char *book_id, size_t bsz) {
+    chosen[0] = '\0';
+    book_id[0] = '\0';
+    if (find_standby_in_root(root, chosen, csz) || find_standby_in_root(fallback_root, chosen, csz)) return "standby";
+    if ((find_current_bookid_in_root(root, book_id, bsz) || find_current_bookid_in_root(fallback_root, book_id, bsz)) &&
+        find_cover_for_bookid(book_id, root, fallback_root, chosen, csz))
+        return "bookid";
+    chosen[0] = '\0';
+    return "none";
+}
+
+/*
+ * vdminipanel icon: the Kindle library "live cover" (the VeraDroid entry shows the book being read).
+ * Writes a W x H 8-bit grayscale PNG: the cover scaled to fill (centre crop), a thin black frame and, in the
+ * lower right corner, a small black tag with a white "continue" triangle, so the entry still reads as VeraDroid.
+ * Prints "key=<bookid or picture>:<size>:<mtime> tier=... src=..." on success (the host writes the entry only
+ * when the key changed). rc 1 = no cover / cannot decode (the caller keeps the normal icon).
+ */
+static int cmd_icon(int argc, char **argv) {
+    const char *root = NULL, *fallback_root = NULL, *out = NULL;
+    int W = 360, H = 480;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) root = argv[++i];
+        else if (strcmp(argv[i], "--fallback-root") == 0 && i + 1 < argc) fallback_root = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
+        else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &W, &H) != 2) W = 0;
+        } else {
+            fprintf(stderr, "Usage: vdminipanel icon --out <png> [--root <dir>] [--fallback-root <dir>] [--size WxH]\n");
+            return 2;
+        }
+    }
+    if (!out || W < 64 || H < 64 || W > 1200 || H > 1600) {
+        fprintf(stderr, "vdminipanel icon: need --out and a size between 64x64 and 1200x1600\n");
+        return 2;
+    }
+    if (!root || !root[0]) root = "/mnt/base-us/system/veradroid-mini";
+
+    char chosen[512], book_id[64];
+    const char *tier = find_cover_any(root, fallback_root, chosen, sizeof(chosen), book_id, sizeof(book_id));
+    if (!chosen[0]) {
+        fprintf(stderr, "no cover (bookid=%s)\n", book_id[0] ? book_id : "none");
+        return 1;
+    }
+    struct stat st;
+    if (stat(chosen, &st) != 0 || st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+        fprintf(stderr, "cover unreadable: %s\n", chosen);
+        return 1;
+    }
+    int sw = 0, sh = 0, sn = 0;
+    unsigned char *src = stbi_load(chosen, &sw, &sh, &sn, 1);
+    if (!src || sw < 16 || sh < 16) {
+        if (src) stbi_image_free(src);
+        fprintf(stderr, "cannot decode %s (only JPEG / PNG / GIF / BMP)\n", chosen);
+        return 1;
+    }
+    unsigned char *dst = malloc((size_t)W * (size_t)H);
+    if (!dst) { stbi_image_free(src); return 1; }
+
+    /* Fill: crop the source to the target aspect (centred), then box-average down (or nearest up). */
+    int cw = sw, ch = sh, cx = 0, cy = 0;
+    if ((int64_t)sw * H > (int64_t)sh * W) { cw = (int)((int64_t)sh * W / H); cx = (sw - cw) / 2; }
+    else { ch = (int)((int64_t)sw * H / W); cy = (sh - ch) / 2; }
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    for (int y = 0; y < H; y++) {
+        int y0 = cy + (int)((int64_t)y * ch / H), y1 = cy + (int)((int64_t)(y + 1) * ch / H);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > sh) y1 = sh;
+        for (int x = 0; x < W; x++) {
+            int x0 = cx + (int)((int64_t)x * cw / W), x1 = cx + (int)((int64_t)(x + 1) * cw / W);
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > sw) x1 = sw;
+            uint32_t sum = 0, n = 0;
+            for (int yy = y0; yy < y1; yy++) {
+                const unsigned char *row = src + (size_t)yy * (size_t)sw;
+                for (int xx = x0; xx < x1; xx++) { sum += row[xx]; n++; }
+            }
+            dst[(size_t)y * W + x] = (unsigned char)(n ? sum / n : 255);
+        }
+    }
+    stbi_image_free(src);
+
+    /* Thin black frame: covers with a white background still have an edge in the library grid. */
+    int fr = W / 120 + 1;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (x < fr || y < fr || x >= W - fr || y >= H - fr) dst[(size_t)y * W + x] = 0;
+
+    /* Tag: black square, white ring, white right-pointing triangle ("continue"). */
+    int t = W / 6, m = W / 24, tx = W - m - t, ty = H - m - t, ring = t / 14 + 1;
+    for (int y = ty - ring; y < ty + t + ring; y++)
+        for (int x = tx - ring; x < tx + t + ring; x++) {
+            if (x < 0 || y < 0 || x >= W || y >= H) continue;
+            bool inside = x >= tx && x < tx + t && y >= ty && y < ty + t;
+            dst[(size_t)y * W + x] = inside ? 0 : 255;
+        }
+    int ax = tx + t * 36 / 100, bx = tx + t * 72 / 100, top = ty + t * 27 / 100, bot = ty + t * 73 / 100, mid = (top + bot) / 2;
+    for (int y = top; y <= bot; y++) {
+        int half = mid - top;
+        int dy = y < mid ? y - top : bot - y;              /* 0 at the tips, half at the middle */
+        int xe = ax + (int)((int64_t)(bx - ax) * dy / (half ? half : 1));
+        for (int x = ax; x <= xe && x < W; x++) dst[(size_t)y * W + x] = 255;
+    }
+
+    char tmp[600];
+    int tl = snprintf(tmp, sizeof(tmp), "%s.tmp", out);
+    if (tl <= 0 || (size_t)tl >= sizeof(tmp)) { free(dst); return 1; }
+    stbi_write_png_compression_level = 9;
+    int ok = stbi_write_png(tmp, W, H, 1, dst, W);
+    free(dst);
+    if (!ok || rename(tmp, out) != 0) {
+        unlink(tmp);
+        fprintf(stderr, "cannot write %s\n", out);
+        return 1;
+    }
+    printf("key=%s:%lld:%lld tier=%s src=%s\n", book_id[0] ? book_id : "standby", (long long)st.st_size,
+           (long long)st.st_mtime, tier, chosen);
+    return 0;
+}
+
 static void print_usage(void) {
     printf("vdminipanel — Native FBInk status bar, quick panel & WeRead cover screensaver\n"
            "Usage:\n"
            "  vdminipanel statusbar [--height <20..48>] [--invert] [--no-refresh]\n"
            "  vdminipanel panel --touch <evdev> --cmd-fifo <fifo> [--timeout <sec>] [--no-restore]\n"
-           "  vdminipanel cover [--root <dir>] [--fallback-root <dir>] [--fb | --print-only]\n");
+           "  vdminipanel cover [--root <dir>] [--fallback-root <dir>] [--fb | --print-only]\n"
+           "  vdminipanel icon --out <png> [--root <dir>] [--fallback-root <dir>] [--size WxH]\n");
 }
 
 int main(int argc, char **argv) {
@@ -2180,6 +2368,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "cover") == 0) {
         return cmd_cover(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "icon") == 0) {
+        return cmd_icon(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
         print_usage();
