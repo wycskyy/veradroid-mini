@@ -1,5 +1,7 @@
 # VeraDroid Mini
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E8%B5%9E%E5%8A%A9%E6%94%AF%E6%8C%81-1E3A5F?style=flat-square&logo=stripe&logoColor=white)](https://donate.stripe.com/4gM28t88D9zY4pRgTy3ZK09?prefilled_email=pay%40wenjin.jp)
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **VeraDroid Mini** 是面向 Kindle（尤其是 **256 MB / 512 MB 老机型**：KPW2 / KPW3 / KV / KPW4 / KT4 / Oasis 1·2·3，同时完整支持 1 GB 机型：PW5 / PW6 / PW7 / KT5 / KT6 / KT7 / Scribe / Colorsoft）的**独立极简单应用 Android 7.1 容器运行环境**。
@@ -91,3 +93,12 @@ VeraDroid Mini 衍生自 [VeraDroid](https://github.com/xyc0677/veradroid)，并
 ## 贡献者与致谢（Contributors）
 
 感谢所有上游开发者、社区测试者、日志贡献者与支持者！特别感谢 [@shisandudetaipingyang](https://github.com/shisandudetaipingyang)（[veradroid-mini-kpw4](https://github.com/shisandudetaipingyang/veradroid-mini-kpw4) 单核低内存专项调优与 `#57` 掌阅墨水屏版研究）与 `@xLI4n`（`#55` 深度休眠续航修复）。完整致谢名单请见 [`CONTRIBUTORS.md`](CONTRIBUTORS.md)。
+
+---
+
+## 赞助支持 / Sponsor
+
+如果这个项目对你有帮助，欢迎请作者喝杯咖啡，支持后续维护与新功能开发：
+
+- **Stripe 全球聚合赞助**（支持微信支付 / 支付宝 / Apple Pay / 信用卡，自定义金额）：[点击赞助](https://donate.stripe.com/4gM28t88D9zY4pRgTy3ZK09?prefilled_email=pay%40wenjin.jp)
+- **官网赞助与鸣谢墙**：[veradroid.wenjin.jp/sponsor](https://veradroid.wenjin.jp/sponsor)
